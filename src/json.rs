@@ -13,9 +13,10 @@ pub struct N {
 }
 
 impl N {
+    /// Last duplicate wins, as in JSON.parse (what npm uses).
     pub fn get(&self, k: &str) -> Option<&N> {
         match &self.v {
-            V::Obj(o) => o.iter().find(|(key, _)| key == k).map(|(_, n)| n),
+            V::Obj(o) => o.iter().rev().find(|(key, _)| key == k).map(|(_, n)| n),
             _ => None,
         }
     }
@@ -121,7 +122,7 @@ impl P<'_> {
                             if (0xD800..0xDC00).contains(&cp) && self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
                                 self.i += 2;
                                 let lo = self.hex4();
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + lo.wrapping_sub(0xDC00);
+                                cp = if (0xDC00..0xE000).contains(&lo) { 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00) } else { 0xFFFD };
                             }
                             let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                             let mut buf = [0u8; 4];

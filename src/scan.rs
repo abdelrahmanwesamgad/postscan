@@ -85,8 +85,9 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
     let pj = dir.join("package.json");
     if real_file_len(&pj).is_some() {
         rep.packages += 1;
-        let text = read_capped(&pj, MAX_JSON, rep).unwrap_or_default();
-        let parsed = json::parse(&text).ok();
+        let text = read_capped(&pj, MAX_JSON, rep);
+        // npm strips a leading BOM before parsing
+        let parsed = text.as_deref().and_then(|t| json::parse(t.trim_start_matches('\u{FEFF}')).ok());
         let mut name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some(n) = parsed.as_ref().and_then(|j| j.get("name")).and_then(|n| n.str()) {
             name = n.to_string();
@@ -95,6 +96,10 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
             name = format!("{name}@{v}");
         }
         let ctx = Ctx { root, pkg: clean(&name) };
+        if text.is_some() && parsed.is_none() {
+            let h = Hit { sev: Sev::Medium, line: 1, rule: "package-json-unparsed", msg: "package.json could not be parsed, so its install scripts were not checked".into(), fix: "open the file and check its scripts by hand" };
+            ctx.push(rep, &pj, vec![h], 0, "");
+        }
         if let Some(scripts) = parsed.as_ref().and_then(|j| j.get("scripts")) {
             lifecycle(&ctx, dir, &pj, scripts, rep);
         }

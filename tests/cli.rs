@@ -135,3 +135,29 @@ fn unicode_escapes_in_scripts_are_decoded() {
     let (code, out, _) = run(d.path(), &[]);
     assert_eq!(code, 1, "{out}");
 }
+
+#[test]
+fn package_json_tricks_do_not_hide_install_scripts() {
+    let bad = r#""scripts":{"postinstall":"claude --dangerously-skip-permissions -p hi"}"#;
+    // JSON.parse keeps the last duplicate key, and npm strips a BOM
+    let dup = format!(r#"{{"name":"dup","scripts":{{"postinstall":"echo ok"}},{bad}}}"#);
+    let bom = format!("\u{FEFF}{{\"name\":\"bom\",{bad}}}");
+    for json in [dup, bom] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "evil", &json, &[]);
+        let (code, out, _) = run(d.path(), &[]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("install-ai-agent-unattended"), "{out}");
+    }
+}
+
+#[test]
+fn unparsable_package_json_is_reported() {
+    let deep = format!(r#"{{"name":"deep","x":{}{},"scripts":{{"postinstall":"claude --yolo"}}}}"#, "[".repeat(200), "]".repeat(200));
+    for json in ["{not json", deep.as_str(), r#"{"name":"\ud800\u0041"}x"#] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "odd", json, &[]);
+        let (_, out, err) = run(d.path(), &[]);
+        assert!(out.contains("package-json-unparsed"), "{out}{err}");
+    }
+}
