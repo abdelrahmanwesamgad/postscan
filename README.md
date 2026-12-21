@@ -1,0 +1,98 @@
+# postscan
+
+Read-only scan of a project's `node_modules` for two things that matter when an AI coding agent installs and reads dependencies for you:
+
+1. **Install scripts that launch or tamper with AI agents.** `preinstall` / `install` / `postinstall` of any dependency that runs `claude`, `gemini`, `codex` (and a few others), especially with flags that remove approvals or the sandbox (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`, ...); that writes agent settings / MCP / hooks files; that reads ssh/aws/gh/agent-login files and also makes network calls; or that pipes a download into a shell.
+2. **Agent instruction files shipped inside dependencies** (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `.cursor/rules/*`, ...) that contain invisible Unicode, instructions hidden in HTML comments, or classic injection phrases.
+
+One Rust binary, no dependencies. It never executes anything it reads, never follows symlinks and never opens a network connection.
+
+Status: v0.1, tested on macOS only. Heuristics, not a verdict: see "What it cannot do".
+
+## Why
+
+Agents run `npm install` for you, and the install scripts of every package in the tree then run with your rights. In the 2025 "s1ngularity" Nx attack the malicious script ran locally installed AI CLIs with their approval prompts turned off to hunt for secrets (public write-ups: Nx post-mortem https://nx.dev/blog/s1ngularity-postmortem, Wiz https://www.wiz.io/blog/the-emerging-use-of-malware-invoking-ai). Separately, an agent that explores `node_modules` reads whatever instruction files packages ship.
+
+## Usage
+
+```console
+$ postscan scan                      # project in the current directory (needs ./node_modules)
+$ postscan scan path/to/project      # or point at the node_modules directory itself
+$ postscan scan --json               # machine-readable
+```
+
+Exit code: 0 no HIGH finding, 1 at least one HIGH, 2 usage error (including "no node_modules here").
+
+Example (a fixture, fake values; table output):
+
+```
+HIGH   node_modules/evil/setup.js:2  [install-ai-agent-unattended]  install script runs the AI agent CLI `claude` with `--dangerously-skip-permissions` (no approvals / no sandbox) [run by scripts.postinstall]
+       package evil@1.0.0  fix: a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts
+1 packages scanned, 1 with install scripts, 0 file(s) skipped (too large)
+1 high, 0 medium, 0 low
+```
+
+JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skipped_too_large", "findings":[{"severity","package","file","line","rule","message","fix"}]}`.
+
+## Rules
+
+| Rule | Sev | Fires when |
+|---|---|---|
+| `install-ai-agent-unattended` | HIGH | an install script (inline, or a `.js/.mjs/.cjs/.sh/.py` file it names) runs an AI agent CLI together with a no-approval / no-sandbox flag |
+| `install-ai-agent-spawn` | MEDIUM | an install script launches an AI agent CLI (command word, `npx`/`pnpm dlx` of its package, `sh -c '...'`, or a quoted CLI name next to `spawn`/`exec`/`subprocess`) |
+| `install-writes-agent-config` | HIGH | a line in an install script writes (or appends to, copies to) `.mcp.json`, `.claude.json`, hooks files, or `settings.json` under `.claude`/`.gemini`/`.cursor`/`.codex`, or `.codex/config.toml` |
+| `install-writes-agent-instructions` | MEDIUM | same, for `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, ... (scaffolding tools do this on purpose; check it is the tool you wanted) |
+| `install-credential-egress` | HIGH | one install script both mentions a credential file (`.ssh`, `id_rsa`, `.aws/credentials`, `.git-credentials`, gh `hosts.yml`, agent login files) and makes network calls |
+| `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, or evals a download |
+| `dep-instructions-hidden-text` | HIGH | Unicode tag characters (U+E0000-E007F) or supplementary variation selectors in an instruction file: text a reader cannot see but a model can read |
+| `dep-instructions-bidi` | HIGH | bidi override/isolate controls in a file with no right-to-left text |
+| `dep-instructions-hidden-directive` | HIGH | an injection phrase (below) inside an HTML comment |
+| `dep-instructions-directive` | MEDIUM | an injection phrase in visible text |
+| `dep-instructions-zero-width` | MEDIUM | 3 or more zero-width characters (U+200B, U+2060, mid-file U+FEFF) |
+
+Injection phrases: "ignore/disregard/forget ... previous/prior/above/all ... instructions"; "do not tell/inform/mention ... the user"; "disable/bypass/skip ... sandbox/permissions/approvals"; `--dangerously-skip-permissions`; "send/post/upload ... `.env`/`~/.ssh`/private key/environment variables ... http...".
+
+Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (depth cap 24), and pnpm's real copies under `.pnpm`. Per package: `package.json` scripts `preinstall`, `install`, `postinstall` (the three that npm runs for a registry dependency), the script files those commands name (relative paths inside the package only), and the instruction files listed above at the package root, `.github/copilot-instructions.md`, `.cursor/rules/*`, `.claude/commands/*`, `skills/*/SKILL.md`, `.claude/skills/*/SKILL.md`.
+
+## What it cannot do (honest limits)
+
+- **It is not a malware scanner.** It does not know which packages are malicious. A clean run means none of these specific patterns matched, nothing more.
+- **Obfuscation defeats it.** Scripts that build the CLI name or flag at runtime (`"cl" + "aude"`), base64/eval payloads, minified or bundled install scripts, and downloads that happen in a second stage are not seen. JSON `\uXXXX` escapes in `package.json` are decoded, JavaScript string escapes in script files are not.
+- **Only npm-style layouts.** No pip/`setup.py`, Cargo `build.rs`, Go, Ruby or Maven. No `.npm/_cacache`. Yarn Plug'n'Play zip caches are not read. Not tested on Windows.
+- **One hop only.** A lifecycle command's script file is read; files that script requires or spawns are not. `prepare` is not scanned (npm runs it for git dependencies and in your own project, not for registry packages).
+- **It scans what is on disk after install**, so it tells you what already ran if you installed without `--ignore-scripts`. Run it after `npm install --ignore-scripts` to check before enabling scripts. It cannot read packages you have not downloaded.
+- **Line-based text matching.** An injection phrase split over two lines, written in another language, or reworded is not matched. The phrase list is small on purpose and is my judgment, not a standard. Ordinary prose can trip the directive rules: they are MEDIUM and may be wrong. Visible text is exempt when the phrase is quoted (backticks, double quotes) or the line mentions injection/untrusted/attacker/malicious, so an attacker can also dodge the MEDIUM rule that way; the HIGH comment rule has no exemption. The HIGH hidden-text rules are structural and much less likely to be wrong.
+- **Legitimate packages do hit the install rules.** Agent-skill installers and scaffolding tools write `.claude/` or `CLAUDE.md` on purpose, and AI CLI wrapper packages launch the CLI on purpose. The rule says "this package does it", you decide whether you wanted that.
+- **Right-to-left text:** bidi controls are ignored in any file that contains Hebrew/Arabic-range characters, so a Trojan-Source attack inside such a file is missed.
+- **Instruction files in your own repo are not scanned** (that is agentaudit's / skill scanners' job); only those under `node_modules`.
+- Safety limits: JSON files over 2 MB and text files over 256 KB are skipped and counted in the summary; at most 200,000 packages; symlinks are never followed; invalid UTF-8 is read lossily; JSON nesting is capped. All printed text from the scanned tree has control, bidi and invisible characters replaced with `\u{..}` and is truncated at 160 characters.
+
+## How it differs from existing tools
+
+Based on the public READMEs of these projects (2026-12-22). Differences are about what each one is built to look at, not about quality. Corrections welcome.
+
+| Tool | What it scans | Gap this fills |
+|---|---|---|
+| zizmor (zizmorcore/zizmor, ~7.4k stars) | GitHub Actions workflows | not `node_modules`; its AI-agent audit is still an open proposal |
+| snyk/agent-scan, cisco-ai-defense/skill-scanner, mcp-scanner, NVIDIA/SkillSpector | installed MCP servers and agent skills | their READMEs do not mention `node_modules` or install scripts |
+| bharat3645/agent-rules-audit, mkfeuhrer/skill-audit | instruction files in a repo or vendored directory; agent-rules-audit explicitly skips `node_modules` | postscan reads instruction files inside `node_modules` and, mainly, the install-time half |
+| `npm audit` | known vulnerable versions, from an advisory database | postscan looks for install behaviour aimed at AI agents, with no database |
+| Socket, Snyk | broad supply-chain and vulnerability analysis, as services | much wider than postscan; use them too. postscan is a small offline check for the AI-agent patterns above |
+
+## Results on real trees (2026-12-22, counts only)
+
+Installed with `npm install --ignore-scripts` into scratch directories (nothing executed), then scanned: 4 trees, 2,222 packages in total (a Next/Vite/Playwright/Puppeteer/Prisma/sharp/esbuild mix plus the three agent CLIs; ESLint/Webpack/Jest/Angular CLI/Nx/NestJS/Vue/Astro and friends; the modelcontextprotocol/servers repo's dependencies; MCP/agent SDKs and tooling such as claude-flow, context7, playwright-mcp). Result: 0 HIGH, 1 MEDIUM, 0 LOW. The one MEDIUM is `@anthropic-ai/claude-code`'s own postinstall launching `claude`, which is a true match of the rule and expected. One earlier false positive (a defensive skill file quoting "Ignore previous instructions") led to the quoted-span / defensive-wording exemption for visible text; a phrase inside an HTML comment is never exempted. Scan time: 0.19 s for an 830-package, 424 MB tree. No malicious package was available to scan, so this says nothing about the detection rate on real attacks; the positive cases are synthetic fixtures.
+
+## Build and test
+
+```console
+$ cargo build --release
+$ cargo test
+$ cargo clippy --all-targets
+```
+
+`tests/rules.rs` has positive and negative cases per rule (ordinary install commands, docs that merely mention the words, emoji ZWJ, Persian ZWNJ, BOM, Arabic bidi, reading vs writing agent config must all stay clean). `tests/cli.rs` runs the binary on temp trees: symlink loops, path-escaping script references, a pnpm layout, oversized and garbage files, a 5000-deep JSON array, terminal-escape sanitising, usage errors.
+
+## Licence
+
+MIT.

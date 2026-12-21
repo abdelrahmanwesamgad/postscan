@@ -1,0 +1,18 @@
+[package]
+name = "postscan"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only scan of node_modules for install scripts that launch or tamper with AI coding agents, and for agent instruction files with hidden or injected directives"
+license = "MIT"
+repository = "https://github.com/abdelrahmanwesamgad/postscan"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

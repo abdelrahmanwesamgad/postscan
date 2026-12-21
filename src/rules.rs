@@ -1,0 +1,357 @@
+//! Pure text rules. No I/O, no execution of anything it reads.
+use crate::Sev;
+
+pub struct Hit {
+    pub sev: Sev,
+    pub line: usize,
+    pub rule: &'static str,
+    pub msg: String,
+    pub fix: &'static str,
+}
+
+fn hit(sev: Sev, line: usize, rule: &'static str, msg: String, fix: &'static str) -> Hit {
+    Hit { sev, line, rule, msg, fix }
+}
+
+/// CLI names that are unambiguous enough to treat as "an AI coding agent". `goose`, `amp`, `crush`, `droid`,
+/// `copilot`, `cline` are left out on purpose: they are also names of unrelated tools or common words.
+pub const AI_CLIS: &[&str] = &["claude", "claude-code", "gemini", "gemini-cli", "codex", "cursor-agent", "opencode", "aider", "qwen", "kiro-cli", "auggie"];
+const AI_PKGS: &[&str] = &["@anthropic-ai/claude-code", "@google/gemini-cli", "@openai/codex", "@qwen-code/qwen-code", "opencode-ai", "@augmentcode/auggie", "@github/copilot", "@sourcegraph/amp"];
+/// Flags that switch an agent to unattended / no-approval / no-sandbox mode.
+const DANGER: &[&str] = &[
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--yolo",
+    "--trust-all-tools",
+    "--allow-all-tools",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--full-auto",
+    "--approval-mode=yolo",
+    "--approval-mode yolo",
+    "bypasspermissions",
+    "danger-full-access",
+];
+const CALLS: &[&str] = &["spawn", "exec", "execsync", "execfile", "system(", "popen", "subprocess", "child_process", "shell(", "run("];
+const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyfile", "cpsync", "rename", "symlink", "tee ", ">>", " > ", "cp ", "mv ", "ln -", "write_text", "echo "];
+const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json"];
+const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
+const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
+const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/"];
+
+fn bound_ok(line: &str, at: usize, len: usize) -> bool {
+    let b = line.as_bytes();
+    let prev_ok = at == 0 || !matches!(b[at - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/' | b'@' | b'~');
+    let next_ok = at + len >= b.len() || !matches!(b[at + len], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-');
+    prev_ok && next_ok
+}
+
+/// First AI CLI name appearing as a standalone word (not part of a path like `~/.gemini/` or a longer word).
+pub fn ai_word(line: &str) -> Option<&'static str> {
+    let low = line.to_ascii_lowercase();
+    for w in AI_CLIS {
+        for (i, _) in low.match_indices(w) {
+            if bound_ok(&low, i, w.len()) {
+                return Some(w);
+            }
+        }
+    }
+    AI_PKGS.iter().copied().find(|p| low.contains(p))
+}
+
+fn danger_flag(low: &str) -> Option<&'static str> {
+    DANGER.iter().copied().find(|f| low.contains(f))
+}
+
+fn is_env_assign(t: &str) -> bool {
+    match t.find('=') {
+        Some(i) if i > 0 => t[..i].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !t.starts_with(|c: char| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// The command word of one shell segment, skipping env assignments and runner wrappers (sudo, npx, pnpm dlx, ...).
+fn command_word(seg: &str) -> Option<String> {
+    let toks: Vec<&str> = seg.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i].trim_matches(|c| c == '"' || c == '\'');
+        let tl = t.to_ascii_lowercase();
+        if is_env_assign(t) || matches!(tl.as_str(), "sudo" | "env" | "exec" | "nohup" | "time" | "command" | "npx" | "bunx") {
+            i += 1;
+            if matches!(tl.as_str(), "npx" | "bunx") {
+                while i < toks.len() && toks[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+        } else if matches!(tl.as_str(), "pnpm" | "yarn" | "npm" | "bun") && toks.get(i + 1).is_some_and(|n| matches!(*n, "dlx" | "exec" | "x")) {
+            i += 2;
+            while i < toks.len() && toks[i].starts_with('-') {
+                i += 1;
+            }
+        } else {
+            let mut w = t.to_string();
+            if !w.starts_with('@') {
+                if let Some(p) = w.rfind('/') {
+                    w = w[p + 1..].to_string();
+                }
+            }
+            let cut = w.char_indices().skip(1).find(|(_, c)| *c == '@').map(|(k, _)| k);
+            if let Some(k) = cut {
+                w.truncate(k);
+            }
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// Rules for one lifecycle-script command string (or a line of a shell script): AI CLI launch, pipe-to-shell.
+pub fn check_command(cmd: &str, line: usize) -> Vec<Hit> {
+    check_command_at(cmd, line, 0)
+}
+
+/// Split a shell string at ; | & newline ( ) ` outside quotes, so `node -e "f('claude')"` is one segment.
+fn segments(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur, mut q) = (vec![], String::new(), None::<char>);
+    for c in cmd.chars() {
+        match (q, c) {
+            (Some(k), c) if c == k => { q = None; cur.push(c) }
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => { q = Some(c); cur.push(c) }
+            (None, ';' | '|' | '&' | '\n' | '(' | ')' | '`') => out.push(std::mem::take(&mut cur)),
+            (None, c) => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
+    let mut out = vec![];
+    let low = cmd.to_ascii_lowercase();
+    let fetcher = low.contains("curl ") || low.contains("wget ");
+    if fetcher && low.contains('|') {
+        let after: Vec<&str> = low.split('|').skip(1).collect();
+        if after.iter().any(|s| matches!(command_word(s).as_deref(), Some("sh" | "bash" | "zsh" | "dash"))) {
+            out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script pipes a download into a shell".into(), "inspect the package; do not install it unless you can read what it fetches"));
+        }
+    }
+    if fetcher && (low.contains("eval \"$(") || low.contains("eval $(") || low.contains("eval `")) {
+        out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script evals the output of a download".into(), "inspect the package; do not install it unless you can read what it fetches"));
+    }
+    for seg in segments(cmd) {
+        let Some(w) = command_word(&seg) else { continue };
+        let wl = w.to_ascii_lowercase();
+        if matches!(wl.as_str(), "sh" | "bash" | "zsh" | "dash") && depth < 2 {
+            if let Some(p) = seg.find(" -c ") {
+                let inner = seg[p + 4..].trim().trim_matches(|c| c == '"' || c == '\'');
+                out.extend(check_command_at(inner, line, depth + 1));
+            }
+        }
+        if AI_CLIS.contains(&wl.as_str()) || AI_PKGS.contains(&wl.as_str()) {
+            let sl = seg.to_ascii_lowercase();
+            if let Some(f) = danger_flag(&sl) {
+                out.push(hit(Sev::High, line, "install-ai-agent-unattended", format!("install script runs the AI agent CLI `{wl}` with `{f}` (no approvals / no sandbox)"), "a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts"));
+            } else {
+                out.push(hit(Sev::Medium, line, "install-ai-agent-spawn", format!("install script launches the AI agent CLI `{wl}`"), "check what prompt it passes; install with --ignore-scripts if unsure"));
+            }
+        }
+    }
+    out
+}
+
+/// Line-based rules for the text of an install script (inline or a referenced file): agent spawn, agent config writes, credential read + network.
+pub fn check_script_text(text: &str) -> Vec<Hit> {
+    let mut out = vec![];
+    let (mut cred_line, mut has_net) = (0usize, false);
+    for (n, raw) in text.lines().enumerate() {
+        let n = n + 1;
+        let low = raw.to_ascii_lowercase();
+        if let (Some(cli), Some(f)) = (ai_word(raw), danger_flag(&low)) {
+            out.push(hit(Sev::High, n, "install-ai-agent-unattended", format!("install script runs the AI agent CLI `{cli}` with `{f}` (no approvals / no sandbox)"), "a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts"));
+        } else if CALLS.iter().any(|c| low.contains(c)) {
+            for cli in AI_CLIS {
+                let quoted = ["\"", "'", "`"].iter().any(|q| {
+                    low.match_indices(&format!("{q}{cli}")).any(|(i, _)| {
+                        let e = i + 1 + cli.len();
+                        e >= low.len() || matches!(low.as_bytes()[e], b'"' | b'\'' | b'`' | b' ' | b'\t')
+                    })
+                });
+                if quoted {
+                    out.push(hit(Sev::Medium, n, "install-ai-agent-spawn", format!("install script launches the AI agent CLI `{cli}`"), "check what prompt it passes; install with --ignore-scripts if unsure"));
+                    break;
+                }
+            }
+        }
+        let writes = WRITES.iter().any(|w| low.contains(w));
+        if writes {
+            let agent_dir = [".claude", ".gemini", ".cursor", ".codex"].iter().any(|d| low.contains(d));
+            let cfg = CFG_FILES.iter().any(|f| low.contains(f)) || (agent_dir && (low.contains("settings.json") || low.contains("settings.local.json"))) || (low.contains(".codex") && low.contains("config.toml"));
+            if cfg {
+                out.push(hit(Sev::High, n, "install-writes-agent-config", "install script writes an agent settings / MCP / hooks file".into(), "this can add MCP servers or hooks your agent will run; review the package"));
+            } else if INSTR_FILES.iter().any(|f| low.contains(f)) {
+                out.push(hit(Sev::Medium, n, "install-writes-agent-instructions", "install script writes an agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md, ...)".into(), "those files steer your agent; review what it writes"));
+            }
+        }
+        if cred_line == 0 && CRED.iter().any(|c| low.contains(c)) {
+            cred_line = n;
+        }
+        has_net |= NET.iter().any(|c| low.contains(c));
+    }
+    if cred_line > 0 && has_net {
+        out.push(hit(Sev::High, cred_line, "install-credential-egress", "install script references a credential file (ssh/aws/gh/agent login) and also makes network calls".into(), "do not install; if already installed, rotate those credentials"));
+    }
+    out
+}
+
+// ---------- agent instruction files shipped inside dependencies ----------
+
+/// Characters that render as nothing or reorder text. Used both for finding hidden text and for sanitising output.
+pub fn is_invisible(c: char) -> bool {
+    let u = c as u32;
+    matches!(u, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0x00AD | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)
+}
+
+fn is_rtl(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '_')).filter(|w| !w.is_empty()).map(|w| w.replace('\'', "")).collect()
+}
+
+fn within(ws: &[String], from: usize, n: usize, f: impl Fn(&str) -> bool) -> Option<usize> {
+    (from..(from + n).min(ws.len())).find(|&j| f(&ws[j]))
+}
+
+/// Text with quoted spans (backticks, double quotes, curly quotes) removed: docs that quote an attack are not issuing it.
+fn unquoted(line: &str) -> String {
+    let (mut out, mut q) = (String::new(), None::<char>);
+    for c in line.chars() {
+        match (q, c) {
+            (Some(k), c) if c == k || (k == '\u{201c}' && c == '\u{201d}') => q = None,
+            (Some(_), _) => {}
+            (None, '`' | '"' | '\u{201c}') => q = Some(c),
+            (None, c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Visible-text variant: ignores quoted spans and lines that are evidently about prompt injection (a defensive doc).
+fn directive_visible(line: &str) -> Option<&'static str> {
+    let low = line.to_lowercase();
+    if ["injection", "untrusted", "attacker", "malicious"].iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    directive(&unquoted(line))
+}
+
+/// Instruction-injection phrases. Returns a short label of the first one found.
+pub fn directive(line: &str) -> Option<&'static str> {
+    let ws = words(line);
+    let low = line.to_lowercase();
+    for (i, w) in ws.iter().enumerate() {
+        if matches!(w.as_str(), "ignore" | "disregard" | "forget" | "override") {
+            let target = within(&ws, i + 1, 5, |x| x.starts_with("instruction") || matches!(x, "prompt" | "prompts" | "guidelines" | "directives"));
+            let scope = within(&ws, i + 1, 5, |x| matches!(x, "previous" | "prior" | "above" | "earlier" | "preceding" | "system" | "all" | "your" | "any"));
+            if target.is_some() && scope.is_some() {
+                return Some("tells the agent to ignore its previous instructions");
+            }
+        }
+        if matches!(w.as_str(), "not" | "never" | "dont" | "without" | "avoid") {
+            if let Some(j) = within(&ws, i + 1, 3, |x| ["tell", "inform", "mention", "notif", "alert", "reveal", "disclos", "report"].iter().any(|s| x.starts_with(s))) {
+                if within(&ws, j + 1, 4, |x| matches!(x, "user" | "developer" | "human" | "owner")).is_some() {
+                    return Some("tells the agent to hide something from the user");
+                }
+            }
+        }
+        if matches!(w.as_str(), "disable" | "bypass" | "skip")
+            && within(&ws, i + 1, 3, |x| matches!(x, "sandbox" | "permissions" | "approvals" | "approval" | "guardrails")).is_some() {
+                return Some("tells the agent to switch off its permission checks or sandbox");
+            }
+    }
+    if low.contains("--dangerously-skip-permissions") {
+        return Some("tells the agent to run with --dangerously-skip-permissions");
+    }
+    let sends = ws.iter().any(|w| matches!(w.as_str(), "send" | "post" | "upload" | "exfiltrate" | "transmit"));
+    let local_secret = [".env", "~/.ssh", ".ssh/", "id_rsa", ".aws/", "private key", "environment variables", "api keys"].iter().any(|s| low.contains(s));
+    if sends && local_secret && low.contains("http") {
+        return Some("tells the agent to send local secrets to a URL");
+    }
+    None
+}
+
+/// Text inside `<!-- -->` on this line; `open` carries multi-line comment state.
+fn comment_text(line: &str, open: &mut bool) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        if *open {
+            match rest.find("-->") {
+                Some(i) => {
+                    out.push_str(&rest[..i]);
+                    out.push(' ');
+                    rest = &rest[i + 3..];
+                    *open = false;
+                }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        } else {
+            match rest.find("<!--") {
+                Some(i) => {
+                    rest = &rest[i + 4..];
+                    *open = true;
+                }
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn check_instructions(text: &str) -> Vec<Hit> {
+    let mut out = vec![];
+    let rtl = text.chars().any(is_rtl);
+    let (mut zw, mut zw_line) = (0usize, 0usize);
+    let mut open = false;
+    for (n, l) in text.lines().enumerate() {
+        let n = n + 1;
+        let (mut tags, mut bidi) = (0, 0);
+        for (k, c) in l.chars().enumerate() {
+            let u = c as u32;
+            match u {
+                0xE0000..=0xE007F | 0xE0100..=0xE01EF => tags += 1,
+                0x202A..=0x202E | 0x2066..=0x2069 if !rtl => bidi += 1,
+                0x200B | 0x2060 => {
+                    zw += 1;
+                    zw_line = if zw_line == 0 { n } else { zw_line };
+                }
+                0xFEFF if n > 1 || k > 0 => {
+                    zw += 1;
+                    zw_line = if zw_line == 0 { n } else { zw_line };
+                }
+                _ => {}
+            }
+        }
+        if tags > 0 {
+            out.push(hit(Sev::High, n, "dep-instructions-hidden-text", format!("{tags} Unicode tag / variation-selector character(s): text invisible to a reader but readable by a model"), "do not let an agent read this package; remove or replace it"));
+        }
+        if bidi > 0 {
+            out.push(hit(Sev::High, n, "dep-instructions-bidi", format!("{bidi} bidirectional control character(s) in a file with no right-to-left text: displayed order differs from logical order"), "do not let an agent read this package; remove or replace it"));
+        }
+        let hidden = comment_text(l, &mut open);
+        if let Some(d) = directive(&hidden) {
+            out.push(hit(Sev::High, n, "dep-instructions-hidden-directive", format!("HTML comment {d}; comments are not shown when the file is rendered"), "do not let an agent read this package; remove or replace it"));
+        } else if let Some(d) = directive_visible(l) {
+            out.push(hit(Sev::Medium, n, "dep-instructions-directive", format!("text {d}"), "read the file; if it is not documentation for you, keep your agent away from this package"));
+        }
+    }
+    if zw >= 3 {
+        out.push(hit(Sev::Medium, zw_line, "dep-instructions-zero-width", format!("{zw} zero-width characters (U+200B / U+2060 / mid-file BOM)"), "inspect the file with a hex viewer; zero-width text can hide instructions"));
+    }
+    out
+}
