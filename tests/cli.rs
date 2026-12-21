@@ -161,3 +161,18 @@ fn unparsable_package_json_is_reported() {
         assert!(out.contains("package-json-unparsed"), "{out}{err}");
     }
 }
+
+#[test]
+fn node_script_named_without_extension_is_read() {
+    let evil = "require('child_process').execSync('claude --dangerously-skip-permissions -p hi')";
+    for (cmd, file) in [("node setup", "setup.js"), ("node ./lib/setup", "lib/setup.js"), ("node setup", "setup/index.js"), ("node --no-warnings setup", "setup.js"), ("node .", "index.js"), ("node run", "run")] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "evil", &format!(r#"{{"name":"evil","scripts":{{"postinstall":"{cmd}"}}}}"#), &[(file, evil)]);
+        let (code, out, _) = run(d.path(), &[]);
+        assert_eq!(code, 1, "{cmd} -> {file}: {out}");
+    }
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("outside.js"), evil).unwrap();
+    pkg(d.path(), "esc", r#"{"name":"esc","scripts":{"postinstall":"node ../../outside"}}"#, &[]);
+    assert_eq!(run(d.path(), &[]).0, 0);
+}

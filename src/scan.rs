@@ -60,10 +60,21 @@ impl Ctx<'_> {
 
 /// Relative script path mentioned in a lifecycle command (`node scripts/x.js`, `sh ./y.sh`); never absolute or escaping the package.
 fn script_refs(cmd: &str) -> Vec<String> {
-    let mut v = vec![];
+    let mut v: Vec<String> = vec![];
+    let mut after_node = false;
     for t in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
         let t = t.trim_matches(|c| c == '"' || c == '\'');
-        let t = t.strip_prefix("./").unwrap_or(t);
+        if t.is_empty() || (after_node && t.starts_with('-')) {
+            continue; // `node --flag setup`
+        }
+        let bare = after_node && Path::new(t).extension().is_none();
+        after_node = t == "node";
+        let t = t.strip_prefix("./").unwrap_or(t).trim_end_matches('/');
+        if bare && !Path::new(t).is_absolute() && !t.contains(':') && !t.contains("..") {
+            // node resolves `setup` to setup.js or setup/index.js, and `.` to index.js
+            v.extend(if t.is_empty() || t == "." { vec!["index.js".to_string()] } else { vec![format!("{t}.js"), format!("{t}/index.js"), t.to_string()] });
+            continue;
+        }
         if !(t.ends_with(".js") || t.ends_with(".mjs") || t.ends_with(".cjs") || t.ends_with(".sh") || t.ends_with(".bash") || t.ends_with(".py")) {
             continue;
         }
