@@ -1,0 +1,43 @@
+name: postscan
+description: Scan node_modules for install scripts and instruction files that target AI coding agents
+branding:
+  icon: shield
+  color: purple
+inputs:
+  path:
+    description: Project folder (with node_modules) to scan
+    default: "."
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+      run: |
+        v=$(sed -n 's/^version = "\(.*\)"/\1/p' "$GITHUB_ACTION_PATH/Cargo.toml")
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) t=x86_64-unknown-linux-musl ;;
+          macOS-ARM64) t=aarch64-apple-darwin ;;
+          macOS-X64) t=x86_64-apple-darwin ;;
+          Windows-*) echo "postscan: Windows runners are not supported"; exit 2 ;;
+          *) t=none ;;
+        esac
+        d=$(mktemp -d)
+        f=postscan-$t.tar.gz
+        url=https://github.com/abdelrahmanwesamgad/postscan/releases/download/v$v
+        if curl -fsSL --retry 2 -o "$d/$f" "$url/$f" && curl -fsSL --retry 2 -o "$d/$f.sha256" "$url/$f.sha256"; then
+          (cd "$d" && shasum -a 256 -c "$f.sha256")
+          tar -xzf "$d/$f" -C "$d"
+          bin=$d/postscan
+        else
+          echo "no ready-made v$v binary for $t, building from source"
+          cargo build --release --locked --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$d/target"
+          bin=$d/target/release/postscan
+        fi
+        # findings quote scanned files: stop them from issuing workflow commands through the log
+        token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        echo "::stop-commands::$token"
+        rc=0
+        "$bin" scan "$SCAN_PATH" || rc=$?
+        echo "::$token::"
+        exit $rc

