@@ -10,6 +10,8 @@ const MAX_TEXT: u64 = 256 * 1024;
 const MAX_SCRIPT: u64 = 5 * 1024 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_PACKAGES: usize = 200_000;
+/// Files followed per package, so a hostile one cannot keep the scan busy.
+const MAX_FOLLOWED: usize = 5000;
 const LIFECYCLE: &[&str] = &["preinstall", "install", "postinstall"];
 const INSTR_ROOT: &[&str] = &["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", ".cursorrules", ".windsurfrules"];
 
@@ -87,24 +89,68 @@ fn node_targets(dir: &Path, t: &str) -> Vec<String> {
     v.into_iter().map(|x| x.trim_start_matches('/').to_string()).collect()
 }
 
-/// Script files in the package that a lifecycle command runs (`node scripts/x.js`, `node .`, `sh ./y.sh`).
-fn script_refs(dir: &Path, cmd: &str) -> Vec<String> {
-    const EXTS: [&str; 6] = [".js", ".mjs", ".cjs", ".sh", ".bash", ".py"];
+const EXTS: [&str; 11] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".sh", ".bash", ".py"];
+
+fn is_shell(f: &str) -> bool {
+    f.ends_with(".sh") || f.ends_with(".bash")
+}
+
+/// Script files in the package that a command started in `base` runs (`node scripts/x.js`, `node .`, `cd a && sh ./y.sh`).
+fn script_refs(dir: &Path, base: &str, cmd: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![];
-    let mut after_node = false;
+    let mut bases = vec![base.to_string()];
+    let (mut after_node, mut after_cd) = (false, false);
     for t in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
         let t = t.trim_matches(|c| c == '"' || c == '\'');
         if t.is_empty() || (after_node && t.starts_with('-')) {
             continue; // `node --flag setup`
         }
-        let node_arg = std::mem::replace(&mut after_node, t == "node");
-        let Some(p) = inside(t) else { continue };
-        let refs = if EXTS.iter().any(|e| p.ends_with(e)) { vec![p] } else if node_arg { node_targets(dir, &p) } else { continue };
-        for r in refs {
-            if !v.contains(&r) {
-                v.push(r);
-            }
+        if std::mem::replace(&mut after_cd, t == "cd") {
+            bases.extend(inside(format!("{}/{t}", bases[bases.len() - 1]).trim_start_matches('/')));
+            continue;
         }
+        let node_arg = std::mem::replace(&mut after_node, matches!(t, "node" | "bun" | "tsx" | "ts-node"));
+        if t.starts_with('/') {
+            continue;
+        }
+        for b in &bases {
+            let Some(p) = inside(&format!("{}{t}", if b.is_empty() { String::new() } else { format!("{b}/") })) else { continue };
+            v.extend(if EXTS.iter().any(|e| p.ends_with(e)) { vec![p] } else if node_arg { node_targets(dir, &p) } else { continue });
+        }
+    }
+    v
+}
+
+/// Names of other package.json scripts a command starts: `npm run x`, `yarn x`, `pnpm run x`, `bun run x`.
+fn script_names(cmd: &str) -> Vec<&str> {
+    let t: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '"' | '\'')).filter(|t| !t.is_empty()).collect();
+    let mut v = vec![];
+    for (i, w) in t.iter().enumerate() {
+        if matches!(*w, "npm" | "yarn" | "pnpm" | "bun") {
+            v.extend(t[i + 1..].iter().copied().filter(|x| !x.starts_with('-') && !matches!(*x, "run" | "run-script")).take(1));
+        }
+    }
+    v
+}
+
+/// Files a script loads or starts, going by its quoted strings: `require('./lib/x')`, `join(__dirname, 'x.js')`.
+fn quoted_refs(file: &str, text: &str) -> Vec<String> {
+    let here = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut v = vec![];
+    for t in text.split(['"', '\'', '`', '\n']) {
+        let ext = EXTS.iter().any(|e| t.ends_with(e));
+        let relative = t.starts_with("./") || t.starts_with("../");
+        // `.d.ts` files only hold types and never run
+        if t.len() > 200 || [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| t.ends_with(e)) || !(ext || relative) || t.starts_with('/') || t.contains(char::is_whitespace) {
+            continue;
+        }
+        if let Some(p) = inside(format!("{here}/{t}").trim_start_matches('/')) {
+            if !ext {
+                v.extend([".js", ".mjs", ".cjs", ".ts", "/index.js", "/index.ts"].map(|e| format!("{p}{e}")));
+            }
+            v.push(p);
+        }
+        v.extend(inside(t).filter(|_| ext && !here.is_empty()));
     }
     v
 }
@@ -131,9 +177,7 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
             let h = Hit { sev: Sev::Medium, line: 1, rule: "package-json-unparsed", msg: "package.json is over 2 MB or could not be parsed, so its install scripts were not checked".into(), fix: "open the file and check its scripts by hand" };
             ctx.push(rep, &pj, vec![h], 0, "");
         }
-        if let Some(scripts) = parsed.as_ref().and_then(|j| j.get("scripts")) {
-            lifecycle(&ctx, dir, &pj, scripts, rep);
-        }
+        lifecycle(&ctx, dir, &pj, parsed.as_ref().and_then(|j| j.get("scripts")), rep);
         instructions(&ctx, dir, rep);
     }
     let nm = dir.join("node_modules");
@@ -142,35 +186,84 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
     }
 }
 
-fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: &N, rep: &mut Report) {
+fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Report) {
     let mut any = false;
+    let mut files: Vec<(String, String)> = vec![]; // (path, how it is reached), read in order while it grows
     for key in LIFECYCLE {
-        let Some(n) = scripts.get(key) else { continue };
-        let Some(cmd) = n.str() else { continue };
-        any = true;
-        let via = format!(" [package.json scripts.{key}]");
-        let mut hits = rules::check_command(cmd, 1);
-        hits.extend(rules::check_script_text(cmd));
-        // inline hits all sit on line 1 of the command string; report at the JSON line of the script
-        ctx.push(rep, pj, hits, n.line.saturating_sub(1), &via);
-        for r in script_refs(dir, cmd) {
-            let f = dir.join(&r);
-            let via = format!(" [run by scripts.{key}]");
-            let Some(text) = read_capped(&f, MAX_SCRIPT, rep) else {
-                if real_file_len(&f).is_some() {
-                    let h = Hit { sev: Sev::Medium, line: 1, rule: "install-script-not-checked", msg: "install script is over 5 MB or cannot be read, so it was not checked".into(), fix: "read it by hand before installing, or install with --ignore-scripts" };
-                    ctx.push(rep, &f, vec![h], 0, &via);
-                }
-                continue;
-            };
-            let mut hits = rules::check_script_text(&text);
-            if r.ends_with(".sh") || r.ends_with(".bash") {
-                for (i, l) in text.lines().enumerate() {
-                    hits.extend(rules::check_command(l, i + 1));
+        let mut names = vec![*key];
+        let mut i = 0;
+        while i < names.len() {
+            let name = names[i];
+            i += 1;
+            let Some(n) = scripts.and_then(|s| s.get(name)) else { continue };
+            let Some(cmd) = n.str() else { continue };
+            any = true;
+            let mut hits = rules::check_command(cmd, 1);
+            hits.extend(rules::check_script_text(cmd));
+            // inline hits all sit on line 1 of the command string; report at the JSON line of the script
+            let via = if name == *key { format!(" [package.json scripts.{key}]") } else { format!(" [package.json scripts.{name}, run by scripts.{key}]") };
+            ctx.push(rep, pj, hits, n.line.saturating_sub(1), &via);
+            files.extend(script_refs(dir, "", cmd).into_iter().map(|f| (f, format!(" [run by scripts.{key}]"))));
+            for x in script_names(cmd) {
+                if !names.contains(&x) {
+                    names.push(x);
                 }
             }
-            ctx.push(rep, &f, hits, 0, &via);
         }
+    }
+    // npm runs `node-gyp rebuild` by itself for a package with a binding.gyp, and gyp files can hold shell commands
+    if real_file_len(&dir.join("binding.gyp")).is_some() {
+        any = true;
+        files.push(("binding.gyp".into(), " [node-gyp runs it on install]".into()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let (mut i, mut followed) = (0, 0);
+    while i < files.len() {
+        let (r, via) = files[i].clone();
+        i += 1;
+        let f = dir.join(&r);
+        if !seen.insert(r.clone()) || real_file_len(&f).is_none() {
+            continue;
+        }
+        let not_checked = |msg: &str| vec![Hit { sev: Sev::Medium, line: 1, rule: "install-script-not-checked", msg: msg.into(), fix: "read it by hand before installing, or install with --ignore-scripts" }];
+        followed += 1;
+        if followed > MAX_FOLLOWED {
+            ctx.push(rep, pj, not_checked("install scripts load more than 5000 files; the rest were not checked"), 0, "");
+            break;
+        }
+        let Some(text) = read_capped(&f, MAX_SCRIPT, rep) else {
+            ctx.push(rep, &f, not_checked("install script is over 5 MB or cannot be read, so it was not checked"), 0, &via);
+            continue;
+        };
+        let mut hits = rules::check_script_text(&text);
+        let here = r.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut refs = vec![];
+        if is_shell(&r) {
+            for (i, l) in text.lines().enumerate() {
+                hits.extend(rules::check_command(l, i + 1));
+                refs.extend(script_refs(dir, "", l));
+                refs.extend(script_refs(dir, here, l));
+            }
+        } else {
+            refs = quoted_refs(&r, &text);
+        }
+        if r == "binding.gyp" {
+            for (i, l) in text.lines().enumerate() {
+                // `<!(cmd)` and `<!@(cmd)` run while the file is read
+                for c in l.split("<!").skip(1) {
+                    let c = c.trim_start_matches('@').trim_start_matches('(');
+                    let c = c.rsplit_once(')').map_or(c, |(c, _)| c);
+                    hits.extend(rules::check_command(c, i + 1));
+                    refs.extend(script_refs(dir, "", c));
+                }
+                for c in l.split(['"', '\'']) {
+                    hits.extend(rules::check_command(c, i + 1));
+                }
+            }
+        }
+        ctx.push(rep, &f, hits, 0, &via);
+        let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
+        files.extend(refs.into_iter().filter(|x| !seen.contains(x)).map(|x| (x, via.clone())));
     }
     if any {
         rep.with_install_scripts += 1;

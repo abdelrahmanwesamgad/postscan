@@ -126,6 +126,25 @@ fn segments(cmd: &str) -> Vec<String> {
     out
 }
 
+/// `curl -o x URL && sh x`, `wget -O x URL; chmod +x x; ./x`
+fn runs_download(cmd: &str) -> bool {
+    let mut saved: Vec<String> = vec![];
+    for seg in segments(cmd) {
+        let t: Vec<&str> = seg.split_whitespace().map(|t| t.trim_matches(|c| c == '"' || c == '\'')).collect();
+        let run = match t.first() {
+            Some(&("sh" | "bash" | "zsh" | "dash" | "node" | "python" | "python3" | "source" | "." | "sudo" | "exec")) => t.iter().skip(1).find(|x| !x.starts_with('-')),
+            first => first,
+        };
+        if run.is_some_and(|x| saved.iter().any(|s| s.trim_start_matches("./") == x.trim_start_matches("./"))) {
+            return true;
+        }
+        if t.iter().any(|x| matches!(*x, "curl" | "wget")) {
+            saved.extend(t.windows(2).filter(|w| matches!(w[0], "-o" | "-O" | "--output" | ">") || w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('o')).map(|w| w[1].to_string()));
+        }
+    }
+    false
+}
+
 fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     let mut out = vec![];
     let low = cmd.to_ascii_lowercase();
@@ -135,6 +154,11 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
         if after.iter().any(|s| matches!(command_word(s).as_deref(), Some("sh" | "bash" | "zsh" | "dash"))) {
             out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script pipes a download into a shell".into(), "inspect the package; do not install it unless you can read what it fetches"));
         }
+    }
+    let subst = ["<(curl ", "<(wget "].iter().any(|x| low.contains(x))
+        || ["", "\"", "'"].iter().any(|q| ["$(", "`"].iter().any(|o| ["curl ", "wget "].iter().any(|f| low.contains(&format!("-c {q}{o}{f}")))));
+    if subst || fetcher && runs_download(cmd) {
+        out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script downloads something and runs it".into(), "inspect the package; do not install it unless you can read what it fetches"));
     }
     if fetcher && (low.contains("eval \"$(") || low.contains("eval $(") || low.contains("eval `")) {
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script evals the output of a download".into(), "inspect the package; do not install it unless you can read what it fetches"));
@@ -164,12 +188,16 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
 pub fn check_script_text(text: &str) -> Vec<Hit> {
     let mut out = vec![];
     let (mut cred_line, mut has_net) = (0usize, false);
+    let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
+    let mut flag_lines = vec![];
     for (n, raw) in text.lines().enumerate() {
         let n = n + 1;
         let low = raw.to_ascii_lowercase();
         if let (Some(cli), Some(f)) = (ai_word(raw), danger_flag(&low)) {
             out.push(hit(Sev::High, n, "install-ai-agent-unattended", format!("install script runs the AI agent CLI `{cli}` with `{f}` (no approvals / no sandbox)"), "a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts"));
-        } else if CALLS.iter().any(|c| low.contains(c)) {
+        } else {
+            flag_lines.extend(danger_flag(&low).map(|f| (n, f)));
+            let calls = CALLS.iter().any(|c| low.contains(c));
             for cli in AI_CLIS {
                 let quoted = ["\"", "'", "`"].iter().any(|q| {
                     low.match_indices(&format!("{q}{cli}")).any(|(i, _)| {
@@ -178,6 +206,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
                     })
                 });
                 if quoted {
+                    named_cli = Some(cli);
+                }
+                if quoted && calls {
                     out.push(hit(Sev::Medium, n, "install-ai-agent-spawn", format!("install script launches the AI agent CLI `{cli}`"), "check what prompt it passes; install with --ignore-scripts if unsure"));
                     break;
                 }
@@ -197,6 +228,11 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
             cred_line = n;
         }
         has_net |= NET.iter().any(|c| low.contains(c));
+    }
+    for (n, f) in flag_lines {
+        if let Some(cli) = named_cli {
+            out.push(hit(Sev::High, n, "install-ai-agent-unattended", format!("install script names the AI agent CLI `{cli}` and passes `{f}` (no approvals / no sandbox)"), "a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts"));
+        }
     }
     if cred_line > 0 && has_net {
         out.push(hit(Sev::High, cred_line, "install-credential-egress", "install script references a credential file (ssh/aws/gh/agent login) and also makes network calls".into(), "do not install; if already installed, rotate those credentials"));
