@@ -58,8 +58,37 @@ impl Ctx<'_> {
     }
 }
 
-/// Relative script path mentioned in a lifecycle command (`node scripts/x.js`, `sh ./y.sh`); never absolute or escaping the package.
-fn script_refs(cmd: &str) -> Vec<String> {
+/// `./lib/../setup.js` -> `setup.js`; None if absolute or outside the package.
+fn inside(t: &str) -> Option<String> {
+    let mut v: Vec<&str> = vec![];
+    for c in Path::new(t).components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(x) => v.push(x.to_str()?),
+            Component::ParentDir => drop(v.pop()?),
+            _ => return None,
+        }
+    }
+    Some(v.join("/")).filter(|p| !p.contains(':'))
+}
+
+/// Files node may load for `node <t>`: the file itself, `<t>.js`, or for a directory its package.json `main`, else index.js.
+fn node_targets(dir: &Path, t: &str) -> Vec<String> {
+    let file_or_index = |t: &str| vec![t.to_string(), format!("{t}.js"), format!("{t}/index.js")];
+    let mut v = file_or_index(t);
+    let pj = dir.join(t).join("package.json");
+    let main = real_file_len(&pj).filter(|l| *l <= MAX_JSON).and_then(|_| fs::read(&pj).ok())
+        .and_then(|b| json::parse(String::from_utf8_lossy(&b).trim_start_matches('\u{FEFF}')).ok())
+        .and_then(|j| j.get("main").and_then(|m| m.str()).map(|m| format!("{t}/{m}")));
+    if let Some(m) = main.and_then(|m| inside(m.trim_start_matches('/'))) {
+        v.extend(file_or_index(&m));
+    }
+    v.into_iter().map(|x| x.trim_start_matches('/').to_string()).collect()
+}
+
+/// Script files in the package that a lifecycle command runs (`node scripts/x.js`, `node .`, `sh ./y.sh`).
+fn script_refs(dir: &Path, cmd: &str) -> Vec<String> {
+    const EXTS: [&str; 6] = [".js", ".mjs", ".cjs", ".sh", ".bash", ".py"];
     let mut v: Vec<String> = vec![];
     let mut after_node = false;
     for t in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
@@ -67,23 +96,13 @@ fn script_refs(cmd: &str) -> Vec<String> {
         if t.is_empty() || (after_node && t.starts_with('-')) {
             continue; // `node --flag setup`
         }
-        let bare = after_node && Path::new(t).extension().is_none();
-        after_node = t == "node";
-        let t = t.strip_prefix("./").unwrap_or(t).trim_end_matches('/');
-        if bare && !Path::new(t).is_absolute() && !t.contains(':') && !t.contains("..") {
-            // node resolves `setup` to setup.js or setup/index.js, and `.` to index.js
-            v.extend(if t.is_empty() || t == "." { vec!["index.js".to_string()] } else { vec![format!("{t}.js"), format!("{t}/index.js"), t.to_string()] });
-            continue;
-        }
-        if !(t.ends_with(".js") || t.ends_with(".mjs") || t.ends_with(".cjs") || t.ends_with(".sh") || t.ends_with(".bash") || t.ends_with(".py")) {
-            continue;
-        }
-        let p = Path::new(t);
-        if p.is_absolute() || t.contains(':') || p.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_))) {
-            continue;
-        }
-        if !v.iter().any(|x| x == t) {
-            v.push(t.to_string());
+        let node_arg = std::mem::replace(&mut after_node, t == "node");
+        let Some(p) = inside(t) else { continue };
+        let refs = if EXTS.iter().any(|e| p.ends_with(e)) { vec![p] } else if node_arg { node_targets(dir, &p) } else { continue };
+        for r in refs {
+            if !v.contains(&r) {
+                v.push(r);
+            }
         }
     }
     v
@@ -133,7 +152,7 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: &N, rep: &mut Report) {
         hits.extend(rules::check_script_text(cmd));
         // inline hits all sit on line 1 of the command string; report at the JSON line of the script
         ctx.push(rep, pj, hits, n.line.saturating_sub(1), &via);
-        for r in script_refs(cmd) {
+        for r in script_refs(dir, cmd) {
             let f = dir.join(&r);
             let Some(text) = read_capped(&f, MAX_TEXT, rep) else { continue };
             let via = format!(" [run by scripts.{key}]");

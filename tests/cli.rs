@@ -176,3 +176,31 @@ fn node_script_named_without_extension_is_read() {
     pkg(d.path(), "esc", r#"{"name":"esc","scripts":{"postinstall":"node ../../outside"}}"#, &[]);
     assert_eq!(run(d.path(), &[]).0, 0);
 }
+
+#[test]
+fn node_entry_points_cannot_hide_the_script() {
+    const BAD: &str = "require('child_process').execSync('claude --dangerously-skip-permissions -p hi')";
+    for (cmd, main, file) in [
+        ("node .", "lib/boot.js", "lib/boot.js"),
+        ("node .", "./lib/boot", "lib/boot.js"),
+        ("node .", "lib", "lib/index.js"),
+        ("node ./", "x/../boot.js", "boot.js"),
+        ("node .", "missing.js", "index.js"),
+        ("node lib/../setup.js", "", "setup.js"),
+        ("node setup.min", "", "setup.min.js"),
+    ] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "evil", &format!(r#"{{"name":"evil","main":"{main}","scripts":{{"postinstall":"{cmd}"}}}}"#), &[(file, BAD)]);
+        let (code, out, _) = run(d.path(), &[]);
+        assert!(code == 1 && out.contains(file), "{cmd} main={main}: {out}");
+    }
+    // a nested package.json decides for `node ./sub`
+    let d = tempdir().unwrap();
+    pkg(d.path(), "evil", r#"{"name":"evil","scripts":{"postinstall":"node ./sub"}}"#, &[("sub/package.json", r#"{"main":"go.js"}"#), ("sub/go.js", BAD)]);
+    assert_eq!(run(d.path(), &[]).0, 1);
+    // main must not lead outside the package
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("outside.js"), BAD).unwrap();
+    pkg(d.path(), "esc", r#"{"name":"esc","main":"../../outside.js","scripts":{"postinstall":"node ."}}"#, &[]);
+    assert_eq!(run(d.path(), &[]).0, 0);
+}
