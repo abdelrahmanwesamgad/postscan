@@ -7,7 +7,7 @@ Read-only scan of a project's `node_modules` for two things that matter when an 
 
 One Rust binary, no dependencies. It never executes anything it reads, never follows symlinks and never opens a network connection.
 
-Status: v0.1, tested on macOS only. Heuristics, not a verdict: see "What it cannot do".
+Status: v0.1, tests run on macOS and Linux. Heuristics, not a verdict: see "What it cannot do".
 
 ## Why
 
