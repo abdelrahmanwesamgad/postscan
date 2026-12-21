@@ -56,7 +56,7 @@ fn main() {
                 }
             }
         }
-        Some("--version") => println!("postscan 0.1.0"),
+        Some("--version") => println!("postscan {}", env!("CARGO_PKG_VERSION")),
         _ => {
             eprintln!("usage: postscan scan [PROJECT_DIR|node_modules] [--json]\nread-only; exit 1 if any HIGH finding, 2 on usage error");
             exit(2);
