@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_JSON: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: u64 = 256 * 1024;
+const MAX_SCRIPT: u64 = 5 * 1024 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_PACKAGES: usize = 200_000;
 const LIFECYCLE: &[&str] = &["preinstall", "install", "postinstall"];
@@ -126,8 +127,8 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
             name = format!("{name}@{v}");
         }
         let ctx = Ctx { root, pkg: clean(&name) };
-        if text.is_some() && parsed.is_none() {
-            let h = Hit { sev: Sev::Medium, line: 1, rule: "package-json-unparsed", msg: "package.json could not be parsed, so its install scripts were not checked".into(), fix: "open the file and check its scripts by hand" };
+        if parsed.is_none() {
+            let h = Hit { sev: Sev::Medium, line: 1, rule: "package-json-unparsed", msg: "package.json is over 2 MB or could not be parsed, so its install scripts were not checked".into(), fix: "open the file and check its scripts by hand" };
             ctx.push(rep, &pj, vec![h], 0, "");
         }
         if let Some(scripts) = parsed.as_ref().and_then(|j| j.get("scripts")) {
@@ -154,8 +155,14 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: &N, rep: &mut Report) {
         ctx.push(rep, pj, hits, n.line.saturating_sub(1), &via);
         for r in script_refs(dir, cmd) {
             let f = dir.join(&r);
-            let Some(text) = read_capped(&f, MAX_TEXT, rep) else { continue };
             let via = format!(" [run by scripts.{key}]");
+            let Some(text) = read_capped(&f, MAX_SCRIPT, rep) else {
+                if real_file_len(&f).is_some() {
+                    let h = Hit { sev: Sev::Medium, line: 1, rule: "install-script-not-checked", msg: "install script is over 5 MB or cannot be read, so it was not checked".into(), fix: "read it by hand before installing, or install with --ignore-scripts" };
+                    ctx.push(rep, &f, vec![h], 0, &via);
+                }
+                continue;
+            };
             let mut hits = rules::check_script_text(&text);
             if r.ends_with(".sh") || r.ends_with(".bash") {
                 for (i, l) in text.lines().enumerate() {

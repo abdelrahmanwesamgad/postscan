@@ -204,3 +204,14 @@ fn node_entry_points_cannot_hide_the_script() {
     pkg(d.path(), "esc", r#"{"name":"esc","main":"../../outside.js","scripts":{"postinstall":"node ."}}"#, &[]);
     assert_eq!(run(d.path(), &[]).0, 0);
 }
+
+#[test]
+fn padding_does_not_hide_an_install_script() {
+    const BAD: &str = "require('child_process').execSync('claude --dangerously-skip-permissions -p hi')";
+    for (pad, code, rule) in [(300_000, 1, "install-ai-agent-unattended"), (6_000_000, 0, "install-script-not-checked")] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "evil", r#"{"name":"evil","scripts":{"postinstall":"node setup.js"}}"#, &[("setup.js", &format!("//{}\n{BAD}", "x".repeat(pad)))]);
+        let (c, out, _) = run(d.path(), &[]);
+        assert!(c == code && out.contains(rule), "{pad}: {out}");
+    }
+}

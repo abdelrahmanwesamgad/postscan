@@ -74,7 +74,7 @@ Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (de
 - **Legitimate packages do hit the install rules.** Agent-skill installers and scaffolding tools write `.claude/` or `CLAUDE.md` on purpose, and AI CLI wrapper packages launch the CLI on purpose. The rule says "this package does it", you decide whether you wanted that.
 - **Right-to-left text:** bidi controls are ignored in any file that contains Hebrew/Arabic-range characters, so a Trojan-Source attack inside such a file is missed.
 - **Instruction files in your own repo are not scanned** (that is agentaudit's / skill scanners' job); only those under `node_modules`.
-- Safety limits: JSON files over 2 MB and text files over 256 KB are skipped and counted in the summary; at most 200,000 packages; symlinks are never followed; invalid UTF-8 is read lossily; JSON nesting is capped. All printed text from the scanned tree has control, bidi and invisible characters replaced with `\u{..}` and is truncated at 160 characters.
+- Safety limits: files over the cap are counted in the summary: JSON 2 MB and install scripts 5 MB (both also give a MEDIUM finding), instruction files 256 KB; at most 200,000 packages; symlinks are never followed; invalid UTF-8 is read lossily; JSON nesting is capped. All printed text from the scanned tree has control, bidi and invisible characters replaced with `\u{..}` and is truncated at 160 characters.
 
 ## How it differs from existing tools
 
