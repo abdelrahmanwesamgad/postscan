@@ -17,6 +17,25 @@ cargo install --locked --git https://github.com/abdelrahmanwesamgad/postscan
 
 Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
 
+## Scan every pull request (GitHub Actions)
+
+```yaml
+# .github/workflows/postscan.yml
+name: postscan
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci --ignore-scripts   # install without running anything first
+      - uses: abdelrahmanwesamgad/postscan@1fbacbc8d5b2361e445f279bdc35ea73f2b3dccf # v0.1.2
+```
+
+The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
+
 ## Why
 
 Agents run `npm install` for you, and the install scripts of every package in the tree then run with your rights. In the 2025 "s1ngularity" Nx attack the malicious script ran locally installed AI CLIs with their approval prompts turned off to hunt for secrets (public write-ups: Nx post-mortem https://nx.dev/blog/s1ngularity-postmortem, Wiz https://www.wiz.io/blog/the-emerging-use-of-malware-invoking-ai). Separately, an agent that explores `node_modules` reads whatever instruction files packages ship.
