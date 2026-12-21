@@ -9,6 +9,14 @@ One Rust binary, no dependencies. It never executes anything it reads, never fol
 
 Status: v0.1, tests run on macOS and Linux. Heuristics, not a verdict: see "What it cannot do".
 
+## Install
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/postscan
+```
+
+Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
+
 ## Why
 
 Agents run `npm install` for you, and the install scripts of every package in the tree then run with your rights. In the 2025 "s1ngularity" Nx attack the malicious script ran locally installed AI CLIs with their approval prompts turned off to hunt for secrets (public write-ups: Nx post-mortem https://nx.dev/blog/s1ngularity-postmortem, Wiz https://www.wiz.io/blog/the-emerging-use-of-malware-invoking-ai). Separately, an agent that explores `node_modules` reads whatever instruction files packages ship.
