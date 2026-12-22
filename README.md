@@ -30,7 +30,13 @@ Use `--ignore-scripts` with npm 12 too: one line in a cloned repo's `.npmrc` tur
 
 ## Install
 
-macOS, or Linux on x86_64 (checks the download against its published checksum):
+With [Homebrew](https://brew.sh), on macOS or Linux (x86_64):
+
+```bash
+brew install abdelrahmanwesamgad/tap/postscan
+```
+
+Without Homebrew, macOS, or Linux on x86_64 (checks the download against its published checksum):
 
 ```bash
 t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
@@ -74,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm ci --ignore-scripts   # install without running anything first
-      - uses: abdelrahmanwesamgad/postscan@e3b7a412190071228fbb87ab0af7d698d90de63e # v0.1.11
+      - uses: abdelrahmanwesamgad/postscan@ae08f3360ffc3ac05032d0a5c21c6f4c58663b63 # v0.1.12
 ```
 
 The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
