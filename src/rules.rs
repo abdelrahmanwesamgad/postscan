@@ -36,7 +36,7 @@ const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyf
 const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json", ".github/hooks/", ".grok/hooks/", ".copilot/hooks/"];
 const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
 const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
-const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/"];
+const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
 
 fn bound_ok(line: &str, at: usize, len: usize) -> bool {
     let b = line.as_bytes();
@@ -373,8 +373,8 @@ fn decodes(low: &str) -> bool {
 const RUNS_TEXT: &[&str] = &["eval(", "eval)(", "new function(", "runinthiscontext(", "runinnewcontext(", "runincontext(", "new vm.script(", "._compile(", "exec(", "execsync("];
 
 /// The start of the arguments of every such call.
-fn run_args(low: &str) -> impl Iterator<Item = &str> {
-    RUNS_TEXT.iter().flat_map(move |w| {
+fn run_args<'a>(low: &'a str, calls: &'static [&'static str]) -> impl Iterator<Item = &'a str> {
+    calls.iter().flat_map(move |w| {
         low.match_indices(w).filter_map(move |(i, _)| {
             // `medieval(`, `page.eval(` and `regex.exec(` are other functions
             let before = low[..i].chars().next_back();
@@ -392,6 +392,16 @@ fn run_args(low: &str) -> impl Iterator<Item = &str> {
                 depth == 0
             }).unwrap_or(end)])
         })
+    })
+}
+
+/// `eval(body)` in a file that also downloads: the line of a call that runs a value, not a fixed string, as code.
+/// `exec(cmd)` is left out: installers fetch a binary and start a compiler with it all the time.
+fn runs_value(low: &str) -> bool {
+    run_args(low, &RUNS_TEXT[..8]).any(|a| {
+        // `new Function('a', 'b', body)`: the last argument is the code
+        let code = a.rsplit(',').next().unwrap_or(a).trim();
+        !code.is_empty() && !code.starts_with(['"', '\'', '`']) && !code.ends_with(['"', '\'', '`'])
     })
 }
 
@@ -494,7 +504,7 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
             s.push_str(&without_blobs(l.trim()).to_ascii_lowercase());
         }
         let bits = |t: &str| idents(t).filter_map(|w| vars.get(w)).fold(names(t), |a, b| a | b);
-        if run_args(&s).any(|a| bits(a) & DECODED != 0 || a.matches("\\x").count() >= 8 || a.starts_with("function(p,a,c,k")) {
+        if run_args(&s, RUNS_TEXT).any(|a| bits(a) & DECODED != 0 || a.matches("\\x").count() >= 8 || a.starts_with("function(p,a,c,k")) {
             out.push(hidden_hit(i + 1));
         }
         out.extend(destination(&s).and_then(|d| agent_file_hit(bits(d), i + 1)));
@@ -522,6 +532,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
     let text = &join_strings(text);
     let mut out = vec![];
     let (mut cred_line, mut has_net) = (0usize, false);
+    let mut value_line = 0; // the first line that runs a value as code
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
     let mut flag_lines = vec![];
     for (n, raw) in text.lines().enumerate() {
@@ -560,6 +571,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if cred_line == 0 && CRED.iter().any(|c| low.contains(c)) {
             cred_line = n;
         }
+        if value_line == 0 && runs_value(&low) {
+            value_line = n;
+        }
         has_net |= NET.iter().any(|c| low.contains(c));
     }
     for h in indirect_writes(text) {
@@ -572,6 +586,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if let Some(cli) = named_cli {
             out.push(hit(Sev::High, n, "install-ai-agent-unattended", format!("install script names the AI agent CLI `{cli}` and passes `{f}` (no approvals / no sandbox)"), "a dependency has no reason to drive an agent unattended; remove it or install with --ignore-scripts"));
         }
+    }
+    if value_line > 0 && has_net {
+        out.push(hit(Sev::High, value_line, "install-runs-download", "install script makes network calls and runs text as code (eval, new Function, vm)".into(), "the code it runs can change after you install; do not install it unless you can read what it fetches"));
     }
     if cred_line > 0 && has_net {
         out.push(hit(Sev::High, cred_line, "install-credential-egress", "install script references a credential file (ssh/aws/gh/agent login) and also makes network calls".into(), "do not install; if already installed, rotate those credentials"));

@@ -309,7 +309,7 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
                 }
             }
         }
-        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress" | "install-hidden-code"));
+        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress" | "install-hidden-code" | "install-runs-download"));
         ctx.push(rep, &f, hits, 0, &via);
         deep.push((f, far_hits, via.clone(), far >= LISTED));
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
