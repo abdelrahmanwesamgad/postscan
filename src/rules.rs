@@ -109,7 +109,7 @@ fn command_word(seg: &str) -> Option<String> {
 pub fn check_command(cmd: &str, line: usize) -> Vec<Hit> {
     let mut out = check_command_at(cmd, line, 0);
     // `node -e "require('./x.woff2')"` too
-    if segments(cmd).iter().any(|s| runs_disguised(s)) || loads_disguised(cmd) {
+    if runs_disguised(cmd) || loads_disguised(cmd) {
         out.push(disguised(line));
     }
     out
@@ -119,18 +119,50 @@ fn disguised(line: usize) -> Hit {
     hit(Sev::High, line, "install-disguised-code", "install script runs a font, image or media file as code".into(), "do not install; if already installed, treat the machine as compromised")
 }
 
-/// The file name says font, image or media, so it is not code.
-fn not_code(f: &str) -> bool {
-    const EXT: &[&str] = &["ttf", "otf", "woff", "woff2", "eot", "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "svg", "mp3", "mp4", "wav", "pdf"];
-    f.rsplit_once('.').is_some_and(|(_, e)| EXT.contains(&e.to_ascii_lowercase().as_str()))
+/// The words of a shell line without their quotes, so a quoted path with spaces is one word; `;` marks where a command ends.
+fn shell_words(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur, mut q) = (vec![], String::new(), None::<char>);
+    for c in cmd.chars() {
+        match (q, c) {
+            (Some(k), c) if c == k => q = None,
+            (None, '"' | '\'' | '`') => q = Some(c),
+            (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&') => {
+                out.push(std::mem::take(&mut cur));
+                if !matches!(c, ' ' | '\t') {
+                    out.push(";".into());
+                }
+            }
+            (None, '(') if cur.is_empty() || cur == "$" => cur.clear(),
+            (_, c) => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out.retain(|w| !w.is_empty());
+    out
 }
 
-/// `node ./fonts/fa-solid.woff2`: how malware hides in a package.
-fn runs_disguised(seg: &str) -> bool {
-    let mut w = seg.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
-    w.find(|w| matches!(w.rsplit('/').next(), Some("node" | "bun" | "deno" | "python" | "python3" | "perl" | "ruby" | "sh" | "bash" | "zsh" | "dash")))
-        .and_then(|_| w.find(|x| !x.starts_with('-') && *x != "run"))
-        .is_some_and(not_code)
+/// The file name says font, image, media or text, or it is in a fonts folder without a script's extension: not code.
+fn not_code(f: &str) -> bool {
+    const EXT: &[&str] = &["ttf", "otf", "woff", "woff2", "eot", "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "svg", "mp3", "mp4", "wav", "pdf", "css", "dict", "txt"];
+    const CODE: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "py", "sh", "bash", "rb", "pl", "php"];
+    let f = if f.contains('(') { f } else { f.trim_end_matches(')') };
+    let f = f.rsplit_once(['/', '\\']).map_or(("", f), |(d, n)| (d, n));
+    let fonts = f.0.rsplit(['/', '\\']).next() == Some("fonts");
+    f.1.rsplit_once('.').is_some_and(|(_, e)| {
+        let e = e.to_ascii_lowercase();
+        EXT.contains(&e.as_str()) || fonts && !CODE.contains(&e.as_str())
+    })
+}
+
+/// `node ./fonts/fa-solid.woff2`: how malware hides in a repo or package. No honest project does this.
+fn runs_disguised(cmd: &str) -> bool {
+    const RUN: &[&str] = &["node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "sh", "bash", "zsh", "dash"];
+    let words = shell_words(cmd);
+    words.split(|w| w == ";").any(|w| {
+        let mut w = w.iter().skip_while(|w| !RUN.contains(&w.rsplit('/').next().unwrap_or("")));
+        w.next();
+        w.find(|x| !x.starts_with('-') && *x != "run").is_some_and(|x| not_code(x))
+    }) || words.iter().any(|w| w.len() < cmd.len() && w.contains(' ') && runs_disguised(w)) // `sh -c "node x.ttf"`
 }
 
 /// `require('./fa-solid.woff2')`, `spawn('node', ['fa-solid.woff2'])`

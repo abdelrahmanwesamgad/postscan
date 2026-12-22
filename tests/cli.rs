@@ -346,6 +346,10 @@ fn a_font_or_image_run_as_code_is_high() {
         ("node -e \"require('./x.png')\"", "", 1),
         ("node s.js", "require('./assets/fa-brands.ttf')", 1),
         ("node s.js", "const {spawn}=require('child_process');\nspawn('node', ['a.woff2'])", 1),
+        ("node './my app/fonts/a.ttf'", "", 1),
+        ("node ./app/(dash)/fonts/fa.woff2 || true", "", 1),
+        ("node ./public/fonts/fa-brand-400.orc", "", 1),
+        ("node fonts/build.js && node bin/fonts", "", 0),
         ("node s.js logo.png", "fs.copyFileSync('a.ttf', 'b.ttf')", 0),
         ("cp a.svg b.svg && node s.js", "spawn('convert', ['a.png'])", 0),
     ] {
