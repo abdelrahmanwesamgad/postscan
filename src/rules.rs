@@ -419,10 +419,20 @@ fn names_credentials(low: &str) -> bool {
     })
 }
 
-/// The whole environment turned into text, as in `JSON.stringify(process.env)`; `process.env.PATH` is one setting.
+/// The whole environment turned into text or posted as it is: `JSON.stringify(process.env)`, `requests.post(u, json=dict(os.environ))`;
+/// `process.env.PATH` is one setting.
 fn packs_environment(low: &str) -> bool {
-    let whole = |w: &str| low.match_indices(w).any(|(i, _)| !low[i + w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '[' | '_' | '?')));
-    low.contains("json.stringify(") && whole("process.env") || low.contains("json.dumps(") && whole("os.environ")
+    let whole_in = |s: &str, w: &str| s.match_indices(w).any(|(i, _)| {
+        let rest = &s[i + w.len()..];
+        rest.starts_with(".copy()") || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '[' | '_' | '?'))
+    });
+    // near the call, since a bundle has everything on one line
+    let posted = |call: &str| low.match_indices(call).any(|(i, _)| {
+        let args = low[i..].split(';').next().unwrap_or("");
+        let args: String = args.chars().take(200).collect();
+        whole_in(&args, "process.env") || whole_in(&args, "os.environ")
+    });
+    low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
 }
 
 fn identity_hit(n: usize) -> Hit {
