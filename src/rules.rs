@@ -156,7 +156,11 @@ pub fn check_shell(text: &str) -> Vec<Hit> {
             cur += l;
             continue;
         }
-        out.extend(check_command(&(std::mem::take(&mut cur) + l), at));
+        let l = std::mem::take(&mut cur) + l;
+        // `# Usage: curl … | bash` never runs
+        if !l.trim_start().starts_with('#') {
+            out.extend(check_command(&l, at));
+        }
     }
     out.extend(check_command(&cur, at));
     // comments can hold a lone apostrophe, which would look like an open quote

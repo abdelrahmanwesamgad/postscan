@@ -10,8 +10,10 @@ const MAX_TEXT: u64 = 256 * 1024;
 const MAX_SCRIPT: u64 = 5 * 1024 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_PACKAGES: usize = 200_000;
-/// Past this many loads from the install command, code is more likely a library function nobody calls on install (nx) than an attack.
+/// In a package whose install command loads more than `BIG` files, a match more than `NEAR` loads away is more likely
+/// a library function nobody calls on install (nx, openclaw) than an attack. A short chain of small files stays HIGH.
 const NEAR: usize = 2;
+const BIG: usize = 50;
 /// Files followed per package, so a hostile one cannot keep the scan busy.
 const MAX_FOLLOWED: usize = 5000;
 const LIFECYCLE: &[&str] = &["preinstall", "install", "postinstall"];
@@ -245,6 +247,7 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
     }
     let mut seen = std::collections::HashSet::new();
     let (mut i, mut followed) = (0, 0);
+    let mut deep = vec![];
     while i < files.len() {
         let (r, via, far) = files[i].clone();
         i += 1;
@@ -289,13 +292,18 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
                 }
             }
         }
-        for h in hits.iter_mut().filter(|h| far > NEAR && h.rule == "install-writes-agent-config") {
-            h.sev = Sev::Medium;
-            h.msg = "a file loaded by the install script can write an agent settings / MCP / hooks file".into();
-        }
+        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress"));
         ctx.push(rep, &f, hits, 0, &via);
+        deep.push((f, far_hits, via.clone()));
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
         files.extend(refs.into_iter().filter(|x| !seen.contains(x)).map(|x| (x, via.clone(), far + 1)));
+    }
+    for (f, mut hits, via) in deep {
+        for h in hits.iter_mut().filter(|_| followed > BIG) {
+            h.sev = Sev::Medium;
+            h.msg = format!("loaded by the install script, not known to run: {}", h.msg.replacen("install script ", "code that ", 1));
+        }
+        ctx.push(rep, &f, hits, 0, &via);
     }
     if any {
         rep.with_install_scripts += 1;
