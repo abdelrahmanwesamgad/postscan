@@ -1,6 +1,6 @@
 # postscan
 
-**Check what npm packages would run before they run it.** Every package in `node_modules` can bring an install script, and `npm install` runs it with your rights. postscan reads those scripts and tells you which ones are dangerous, without running anything.
+**npm 12 asks you to approve install scripts. postscan tells you which ones are dangerous first.** Any package in `node_modules` can bring a script that runs with your rights. npm 12 blocks them until you approve each package; npm 11 and older run them right away. postscan reads the scripts without running anything.
 
 ```console
 $ npm ci --ignore-scripts
@@ -19,6 +19,11 @@ HIGH   node_modules/left-padz/package.json:1  [install-disguised-code]  install 
 - agent instruction files inside packages (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, ...) with invisible text, hidden instructions or injection phrases
 
 One Rust binary, no network, never follows symlinks. macOS, Linux and Windows. Heuristics, not a verdict: see "What it cannot do".
+
+| Your npm | Do this |
+|---|---|
+| 12 and newer | `npm install`, then `postscan scan`, then `npm install-scripts approve <pkg>` for the ones you trust |
+| 11 and older | `npm install --ignore-scripts`, then `postscan scan`, then `npm rebuild` if it is clean |
 
 ## Install
 
@@ -65,7 +70,7 @@ The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any i
 
 ## Why
 
-Agents run `npm install` for you, and the install scripts of every package in the tree then run with your rights. In the 2025 "s1ngularity" Nx attack the malicious script ran locally installed AI CLIs with their approval prompts turned off to hunt for secrets (public write-ups: Nx post-mortem https://nx.dev/blog/s1ngularity-postmortem, Wiz https://www.wiz.io/blog/the-emerging-use-of-malware-invoking-ai). Separately, an agent that explores `node_modules` reads whatever instruction files packages ship.
+Agents run `npm install` for you, and with npm 11 or older the install scripts of every package in the tree then run with your rights. With npm 12 the agent can approve them for you just as easily. In the 2025 "s1ngularity" Nx attack the malicious script ran locally installed AI CLIs with their approval prompts turned off to hunt for secrets (public write-ups: Nx post-mortem https://nx.dev/blog/s1ngularity-postmortem, Wiz https://www.wiz.io/blog/the-emerging-use-of-malware-invoking-ai). Separately, an agent that explores `node_modules` reads whatever instruction files packages ship.
 
 ## Usage
 
@@ -116,7 +121,7 @@ Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (de
 - **Obfuscation defeats it.** Scripts that build the CLI name or flag at runtime (`"cl" + "aude"`), base64/eval payloads, minified or bundled install scripts, and downloads that happen in a second stage are not seen. JSON `\uXXXX` escapes in `package.json` are decoded, JavaScript string escapes in script files are not.
 - **Only npm-style layouts.** No pip/`setup.py`, Cargo `build.rs`, Go, Ruby or Maven. No `.npm/_cacache`. Yarn Plug'n'Play zip caches are not read.
 - **It follows files by their names in the text.** From a lifecycle command it follows `npm run`/`yarn`/`run-s` scripts with their `pre` and `post` scripts, `cd`, relative `require`/`import`, quoted script file names, shell scripts (also without an extension) and `binding.gyp`, up to 5,000 files per package. A file name that is built at runtime, or code inside another package that the script loads, is not followed. `prepare` is not scanned (npm runs it for git dependencies and in your own project, not for registry packages).
-- **It scans what is on disk after install**, so it tells you what already ran if you installed without `--ignore-scripts`. Run it after `npm install --ignore-scripts` to check before enabling scripts. It cannot read packages you have not downloaded.
+- **It scans what is on disk after install**, so with npm 11 or older it tells you what already ran if you installed without `--ignore-scripts`. Run it after `npm install --ignore-scripts` to check before enabling scripts. It cannot read packages you have not downloaded.
 - **Line-based text matching.** An injection phrase split over two lines, written in another language, or reworded is not matched. The phrase list is small on purpose and is my judgment, not a standard. Ordinary prose can trip the directive rules: they are MEDIUM and may be wrong. Visible text is exempt when the phrase is quoted (backticks, double quotes) or the line mentions injection/untrusted/attacker/malicious, so an attacker can also dodge the MEDIUM rule that way; the HIGH comment rule has no exemption. The HIGH hidden-text rules are structural and much less likely to be wrong.
 - **Code that is loaded is not always run.** When an install command loads more than 50 files, a match for agent config writes or credentials more than two loads away is MEDIUM, not HIGH: nx and openclaw load such library functions on install without evidence that they are called. An attacker who ships a large enough library can use that to get a MEDIUM.
 - **Legitimate packages do hit the install rules.** Agent-skill installers and scaffolding tools write `.claude/` or `CLAUDE.md` on purpose, and AI CLI wrapper packages launch the CLI on purpose. The rule says "this package does it", you decide whether you wanted that.
