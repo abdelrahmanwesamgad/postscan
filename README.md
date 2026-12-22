@@ -23,8 +23,10 @@ One Rust binary, no network, never follows symlinks. macOS, Linux and Windows. H
 
 | Your npm | Do this |
 |---|---|
-| 12 and newer | `npm install`, then `postscan scan`, then `npm install-scripts approve <pkg>` for the ones you trust |
+| 12 and newer | `npm install --ignore-scripts`, then `postscan scan`, then `npm install-scripts approve <pkg>` for the ones you trust and `npm rebuild` |
 | 11 and older | `npm install --ignore-scripts`, then `postscan scan`, then `npm rebuild` if it is clean |
+
+Use `--ignore-scripts` with npm 12 too: one line in a cloned repo's `.npmrc` turns the approval step off, and this flag wins over it.
 
 ## Install
 
