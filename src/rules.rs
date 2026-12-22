@@ -302,7 +302,7 @@ fn check_embedded(line: &str, n: usize) -> impl Iterator<Item = Hit> + '_ {
     if line.len() < 4000 && line.to_ascii_lowercase().contains("powershell") {
         cmds.push(cmds.iter().skip(1).step_by(2).map(|s| format!("{s} ")).collect());
     }
-    cmds.into_iter().filter(|s| s.len() > 8).flat_map(move |s| check_command(&s, n)).filter(|h| matches!(h.rule, "install-pipe-to-shell" | "install-hidden-code" | "install-identity-egress" | "install-env-egress")).take(1)
+    cmds.into_iter().filter(|s| s.len() > 8).flat_map(move |s| check_command(&s, n)).filter(|h| matches!(h.rule, "install-pipe-to-shell" | "install-hidden-code" | "install-identity-egress" | "install-env-egress" | "install-dns-egress")).take(1)
 }
 
 fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
@@ -429,6 +429,10 @@ fn identity_hit(n: usize) -> Hit {
     hit(Sev::High, n, "install-identity-egress", "install script sends your user name or machine name to a server".into(), "this is how a trial attack reports back; do not install it")
 }
 
+fn dns_hit(n: usize) -> Hit {
+    hit(Sev::High, n, "install-dns-egress", "install script puts data into the name of a DNS lookup, which sends it out unnoticed".into(), "honest packages look up fixed names; do not install it")
+}
+
 fn env_hit(n: usize) -> Hit {
     hit(Sev::High, n, "install-env-egress", "install script packs up all environment variables and also makes network calls".into(), "they often hold tokens and keys; do not install; if you already did, rotate them")
 }
@@ -455,9 +459,14 @@ fn sends_identity(low: &str, n: usize) -> Option<Hit> {
                 piped = piped.take().or_else(|| prints(cmd));
                 return None;
             }
-            ["$(", "`"].iter().find_map(|o| args.match_indices(o).find_map(|(k, _)| prints(&args[k + o.len()..])))
+            let web = matches!(program(w), "curl" | "wget");
+            // `ping $(hostname)` and `$(hostname).local` look up this computer itself
+            let leaves = |rest: &str, close: char| web || rest.split_once(close).is_some_and(|(_, r)| r.starts_with('.') && !r.starts_with(".local"));
+            [("$(", ')'), ("`", '`')].iter().find_map(|(o, close)| args.match_indices(o).map(|(k, _)| &args[k + o.len()..]).filter(|r| leaves(r, *close)).find_map(prints))
                 .or_else(|| ["%username%", "%computername%"].iter().any(|v| args.contains(v)).then(|| identity_hit(n)))
                 .or_else(|| piped.take().filter(|_| args.contains("@-")))
+                // these only ever look a name up, so what is in the name is what gets sent
+                .map(|h| if web { h } else { dns_hit(n) })
         })
     })
 }
@@ -686,7 +695,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         out.push(hit(Sev::High, value_line, "install-runs-download", "install script makes network calls and runs text as code (eval, new Function, vm)".into(), "the code it runs can change after you install; do not install it unless you can read what it fetches"));
     }
     if dns_line > 0 && reads_id {
-        out.push(hit(Sev::High, dns_line, "install-dns-egress", "install script puts data into the name of a DNS lookup, which sends it out unnoticed".into(), "honest packages look up fixed names; do not install it"));
+        out.push(dns_hit(dns_line));
     } else if user_line > 0 && host_line > 0 && has_net {
         out.push(hit(Sev::Medium, user_line, "install-identity-egress", "install script reads the user name and the machine name and also makes network calls".into(), "usage statistics do this, and so does a trial attack; read what it sends"));
     }
