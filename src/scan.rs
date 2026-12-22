@@ -53,7 +53,8 @@ struct Ctx<'a> {
 }
 impl Ctx<'_> {
     fn rel(&self, p: &Path) -> String {
-        clean(&p.strip_prefix(self.root).unwrap_or(p).to_string_lossy())
+        let r = clean(&p.strip_prefix(self.root).unwrap_or(p).to_string_lossy());
+        if cfg!(windows) { r.replace('\\', "/") } else { r }
     }
     fn push(&self, rep: &mut Report, file: &Path, hits: Vec<Hit>, line_off: usize, via: &str) {
         for h in hits {

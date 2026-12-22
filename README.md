@@ -1,28 +1,47 @@
 # postscan
 
-Read-only scan of a project's `node_modules` for two things that matter when an AI coding agent installs and reads dependencies for you:
+**Check what npm packages would run before they run it.** Every package in `node_modules` can bring an install script, and `npm install` runs it with your rights. postscan reads those scripts and tells you which ones are dangerous, without running anything.
 
-1. **Install scripts that launch or tamper with AI agents.** `preinstall` / `install` / `postinstall` of any dependency that runs `claude`, `gemini`, `codex` (and a few others), especially with flags that remove approvals or the sandbox (`--dangerously-skip-permissions`, `--yolo`, `--full-auto`, ...); that writes agent settings / MCP / hooks files; that reads ssh/aws/gh/agent-login files and also makes network calls; or that pipes a download into a shell.
-2. **Agent instruction files shipped inside dependencies** (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, `.cursor/rules/*`, ...) that contain invisible Unicode, instructions hidden in HTML comments, or classic injection phrases.
+```console
+$ npm ci --ignore-scripts
+$ postscan scan
+HIGH   node_modules/left-padz/package.json:1  [install-disguised-code]  install script runs a font, image or media file as code [package.json scripts.postinstall]
+       package left-padz@1.0.4  fix: do not install; if already installed, treat the machine as compromised
+1 packages scanned, 1 with install scripts, 0 file(s) skipped (too large)
+1 high, 0 medium, 0 low
+```
 
-One Rust binary, no dependencies. It never executes anything it reads, never follows symlinks and never opens a network connection.
+(A made-up package.) It looks for:
 
-Status: v0.1, tests run on macOS and Linux. Heuristics, not a verdict: see "What it cannot do".
+- install scripts that download code and run it, in sh, cmd, PowerShell, JavaScript or Python, or run a file disguised as a font or image
+- install scripts that read ssh, aws, gh or agent-login files and also use the network
+- install scripts that start an AI agent (`claude`, `gemini`, `codex`, ...) with approvals off, or change its settings, hooks or MCP servers
+- agent instruction files inside packages (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, ...) with invisible text, hidden instructions or injection phrases
+
+One Rust binary, no network, never follows symlinks. macOS, Linux and Windows. Heuristics, not a verdict: see "What it cannot do".
 
 ## Install
 
-```bash
-cargo install --locked --git https://github.com/abdelrahmanwesamgad/postscan
-```
-
-Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
-
-Without Rust, download the release binary (macOS, or Linux on x86_64) and check it against its published checksum:
+macOS, or Linux on x86_64 (checks the download against its published checksum):
 
 ```bash
 t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
 curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/postscan/releases/latest/download/postscan-$t.tar.gz{,.sha256}
 shasum -a 256 -c postscan-$t.tar.gz.sha256 && tar -xzf postscan-$t.tar.gz && ./postscan --version
+```
+
+Windows (PowerShell):
+
+```powershell
+$f = "postscan-x86_64-pc-windows-gnu.tar.gz"
+curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/postscan/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/postscan/releases/latest/download/$f.sha256"
+if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\postscan.exe --version } else { "checksum does not match" }
+```
+
+With [Rust](https://rustup.rs), on any of them:
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/postscan
 ```
 
 ## Scan every pull request (GitHub Actions)
@@ -79,7 +98,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 | `install-writes-agent-instructions` | MEDIUM | same, for `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, ... (scaffolding tools do this on purpose; check it is the tool you wanted) |
 | `install-credential-egress` | HIGH | one install script both mentions a credential file (`.ssh`, `id_rsa`, `.aws/credentials`, `.git-credentials`, gh `hosts.yml`, agent login files) and makes network calls |
 | `install-disguised-code` | HIGH | an install script runs or `require`s a font, image or media file as code (`node fonts/x.woff2`) |
-| `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, evals a download, or saves one and runs it |
+| `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, evals a download, or saves one and runs it; the same with cmd and PowerShell (`iwr … \| iex`, `-enc` base64, `mshta`, `certutil`) |
 | `package-json-unparsed` | MEDIUM | a dependency's `package.json` could not be parsed, so its install scripts were not checked |
 | `dep-instructions-hidden-text` | HIGH | Unicode tag characters (U+E0000-E007F) or supplementary variation selectors in an instruction file: text a reader cannot see but a model can read |
 | `dep-instructions-bidi` | HIGH | bidi override/isolate controls in a file with no right-to-left text |
@@ -95,7 +114,7 @@ Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (de
 
 - **It is not a malware scanner.** It does not know which packages are malicious. A clean run means none of these specific patterns matched, nothing more.
 - **Obfuscation defeats it.** Scripts that build the CLI name or flag at runtime (`"cl" + "aude"`), base64/eval payloads, minified or bundled install scripts, and downloads that happen in a second stage are not seen. JSON `\uXXXX` escapes in `package.json` are decoded, JavaScript string escapes in script files are not.
-- **Only npm-style layouts.** No pip/`setup.py`, Cargo `build.rs`, Go, Ruby or Maven. No `.npm/_cacache`. Yarn Plug'n'Play zip caches are not read. Not tested on Windows.
+- **Only npm-style layouts.** No pip/`setup.py`, Cargo `build.rs`, Go, Ruby or Maven. No `.npm/_cacache`. Yarn Plug'n'Play zip caches are not read.
 - **It follows files by their names in the text.** From a lifecycle command it follows `npm run`/`yarn`/`run-s` scripts with their `pre` and `post` scripts, `cd`, relative `require`/`import`, quoted script file names, shell scripts (also without an extension) and `binding.gyp`, up to 5,000 files per package. A file name that is built at runtime, or code inside another package that the script loads, is not followed. `prepare` is not scanned (npm runs it for git dependencies and in your own project, not for registry packages).
 - **It scans what is on disk after install**, so it tells you what already ran if you installed without `--ignore-scripts`. Run it after `npm install --ignore-scripts` to check before enabling scripts. It cannot read packages you have not downloaded.
 - **Line-based text matching.** An injection phrase split over two lines, written in another language, or reworded is not matched. The phrase list is small on purpose and is my judgment, not a standard. Ordinary prose can trip the directive rules: they are MEDIUM and may be wrong. Visible text is exempt when the phrase is quoted (backticks, double quotes) or the line mentions injection/untrusted/attacker/malicious, so an attacker can also dodge the MEDIUM rule that way; the HIGH comment rule has no exemption. The HIGH hidden-text rules are structural and much less likely to be wrong.

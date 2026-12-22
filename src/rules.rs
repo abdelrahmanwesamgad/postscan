@@ -159,7 +159,7 @@ fn runs_disguised(cmd: &str) -> bool {
     const RUN: &[&str] = &["node", "nodejs", "bun", "deno", "python", "python3", "perl", "ruby", "php", "sh", "bash", "zsh", "dash"];
     let words = shell_words(cmd);
     words.split(|w| w == ";").any(|w| {
-        let mut w = w.iter().skip_while(|w| !RUN.contains(&w.rsplit('/').next().unwrap_or("")));
+        let mut w = w.iter().skip_while(|w| !RUN.contains(&program(&w.to_ascii_lowercase())));
         w.next();
         w.find(|x| !x.starts_with('-') && *x != "run").is_some_and(|x| not_code(x))
     }) || words.iter().any(|w| w.len() < cmd.len() && w.contains(' ') && runs_disguised(w)) // `sh -c "node x.ttf"`
@@ -207,6 +207,66 @@ fn runs_download(cmd: &str) -> bool {
     false
 }
 
+/// A program's name without its folder or `.exe`, lowercase input expected.
+fn program(w: &str) -> &str {
+    let w = w.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '`' | ';' | ',')).rsplit(['/', '\\']).next().unwrap_or("");
+    w.strip_suffix(".exe").unwrap_or(w)
+}
+
+/// `powershell -enc ...` carries its script as base64 of UTF-16.
+fn powershell_encoded(cmd: &str) -> Option<String> {
+    let t: Vec<&str> = cmd.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+    let i = t.iter().position(|w| matches!(program(&w.to_ascii_lowercase()), "powershell" | "pwsh"))?;
+    let b64 = t[i..].windows(2).find(|w| w[0].strip_prefix(['-', '/']).is_some_and(|o| {
+        let o = o.to_ascii_lowercase();
+        o == "ec" || !o.is_empty() && "encodedcommand".starts_with(&o)
+    }))?[1];
+    let (mut bytes, mut acc, mut bits) = (vec![], 0u32, 0);
+    for c in b64.trim_end_matches('=').bytes() {
+        let v = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|&x| x == c)?;
+        acc = (acc << 6 | v as u32) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    Some(String::from_utf16_lossy(&bytes.chunks(2).filter_map(|b| Some(u16::from_le_bytes([b[0], *b.get(1)?]))).collect::<Vec<_>>()))
+}
+
+/// The same for cmd and PowerShell: `iwr URL | iex`, `mshta URL`, `certutil -urlcache -f URL a.exe && a.exe`.
+fn runs_remote_windows(cmd: &str) -> bool {
+    if powershell_encoded(cmd).is_some_and(|c| runs_remote_windows(&c)) {
+        return true;
+    }
+    let l = cmd.to_ascii_lowercase().replace("||", ";");
+    let has = |s: &str, names: &[&str]| s.split(|c: char| c.is_whitespace() || "();|&`$<>\"'{}=,[]".contains(c)).any(|w| names.contains(&program(w)));
+    // with an argument after it: a list of command names (`cmd|curl|cut`) fetches nothing
+    let fetches = |s: &str| s.trim().rsplit_once(char::is_whitespace).is_some_and(|(s, _)| s.split_whitespace().any(|w| {
+        let w = w.trim_end_matches(['"', '\'']).rsplit(|c| "();|&`$<>\"'{}=,[]".contains(c)).next().unwrap_or("");
+        matches!(program(w), "iwr" | "irm" | "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "start-bitstransfer" | "bitsadmin")
+    })) || s.contains("certutil") && s.contains("urlcache") || s.contains(".downloadstring(") || s.contains(".downloadfile(");
+    if fetches(&l) && (has(&l, &["iex", "invoke-expression"]) || l.split('|').skip(1).any(|p| p.split_whitespace().next().is_some_and(|w| matches!(program(w), "cmd" | "powershell" | "pwsh")))) {
+        return true;
+    }
+    let mut saved: Vec<&str> = vec![];
+    for seg in l.split(['\n', ';', '|', '&']) {
+        let t: Vec<&str> = seg.split(|c: char| c.is_whitespace() || "()'\",".contains(c)).filter(|w| !w.is_empty()).collect();
+        if has(seg, &["mshta", "regsvr32", "msiexec"]) && (seg.contains("http://") || seg.contains("https://")) {
+            return true;
+        }
+        if fetches(seg) {
+            saved.extend(t.iter().filter(|w| !w.contains("://") && [".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".scr", ".hta"].iter().any(|e| w.ends_with(e))).map(|w| program(w)));
+        } else {
+            let start = t.iter().position(|w| !matches!(program(w), "start" | "start-process" | "call" | "powershell" | "pwsh" | "cmd" | "cscript" | "wscript" | "msiexec") && !w.starts_with(['-', '/'])).map(|i| t[i]);
+            if start.is_some_and(|w| saved.contains(&program(w))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Rules for a whole shell script. Lines ending in `\` are joined; a file saved on one line may be run on a later one.
 pub fn check_shell(text: &str) -> Vec<Hit> {
     let (mut out, mut cur, mut at) = (vec![], String::new(), 1);
@@ -236,7 +296,13 @@ pub fn check_shell(text: &str) -> Vec<Hit> {
 
 /// `execSync('curl … | sh')` in a JavaScript or Python install script.
 fn check_embedded(line: &str, n: usize) -> impl Iterator<Item = Hit> + '_ {
-    line.split(['"', '\'', '`']).filter(|s| s.contains("curl ") || s.contains("wget ")).flat_map(move |s| check_command(s, n)).filter(|h| h.rule == "install-pipe-to-shell")
+    let line = line.replace("\\\\", "\\").replace("\\\"", "").replace("\\'", "");
+    let mut cmds: Vec<String> = line.split(['"', '\'', '`']).map(String::from).collect();
+    // spawn('powershell', ['-enc', '...']); a minified bundle is not one command
+    if line.len() < 4000 && line.to_ascii_lowercase().contains("powershell") {
+        cmds.push(cmds.iter().skip(1).step_by(2).map(|s| format!("{s} ")).collect());
+    }
+    cmds.into_iter().filter(|s| s.len() > 8).flat_map(move |s| check_command(&s, n)).filter(|h| h.rule == "install-pipe-to-shell").take(1)
 }
 
 fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
@@ -257,7 +323,7 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     }
     let subst = ["<(curl ", "<(wget "].iter().any(|x| low.contains(x))
         || ["", "\"", "'"].iter().any(|q| ["$(", "`"].iter().any(|o| ["curl ", "wget "].iter().any(|f| low.contains(&format!("-c {q}{o}{f}")))));
-    if subst || fetcher && runs_download(cmd) {
+    if subst || fetcher && runs_download(cmd) || out.is_empty() && runs_remote_windows(cmd) {
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script downloads something and runs it".into(), "inspect the package; do not install it unless you can read what it fetches"));
     }
     if fetcher && (low.contains("eval \"$(") || low.contains("eval $(") || low.contains("eval `")) {
