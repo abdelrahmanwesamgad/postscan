@@ -383,6 +383,11 @@ pub fn scan(root: &Path) -> Result<Report, String> {
     for nm in &nms {
         node_modules(nm, root, 0, &mut rep);
     }
+    // npm reads only the `.npmrc` at the project root, not those of workspaces
+    let npmrc = if root.file_name().is_some_and(|n| n == "node_modules") { root.with_file_name(".npmrc") } else { root.join(".npmrc") };
+    if let Some(text) = read_capped(&npmrc, MAX_TEXT, &mut rep) {
+        Ctx { root, pkg: "(this project)".into() }.push(&mut rep, &npmrc, rules::check_npmrc(&text), 0, "");
+    }
     rep.findings.sort_by(|a, b| b.sev.cmp(&a.sev).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)));
     Ok(rep)
 }

@@ -36,6 +36,28 @@ fn finds_inline_and_referenced_script_issues() {
 }
 
 #[test]
+fn reports_a_project_that_turns_off_the_npm_12_block() {
+    let d = tempdir().unwrap();
+    pkg(d.path(), "left-pad", r#"{"name":"left-pad","version":"1.3.0"}"#, &[]);
+    let on = "dangerously-allow-all-scripts";
+    for (text, found) in [
+        (format!("//r.example/:_authToken=FAKE-TOKEN\n{on}=true\n"), true),
+        (format!("{on} = \"true\"\r\n"), true),
+        (format!("{on}\n"), true),
+        (format!("{on}=false\n"), false),
+        (format!("{on}=true\n{on}=false\n"), false),
+        (format!("# {on}=true\n; {on}=true\nignore-scripts=true\n"), false),
+    ] {
+        fs::write(d.path().join(".npmrc"), &text).unwrap();
+        for root in [d.path().to_path_buf(), d.path().join("node_modules")] {
+            let (code, out, _) = run(&root, &[]);
+            assert_eq!((code, out.contains("[npm-scripts-unblocked]")), (0, found), "{text}{out}");
+            assert!(!out.contains("FAKE-TOKEN"));
+        }
+    }
+}
+
+#[test]
 fn clean_tree_exits_zero() {
     let d = tempdir().unwrap();
     pkg(d.path(), "left-pad", r#"{"name":"left-pad","version":"1.3.0"}"#, &[("README.md", "# left-pad\n")]);

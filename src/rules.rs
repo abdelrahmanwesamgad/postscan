@@ -521,6 +521,18 @@ fn comment_text(line: &str, open: &mut bool) -> String {
     out
 }
 
+/// npm 12 runs no install script before you approve it; this line in the project's `.npmrc` turns that off.
+/// The last line wins, as in npm, and a key without a value means true.
+pub fn check_npmrc(text: &str) -> Vec<Hit> {
+    let last = text.lines().enumerate().filter_map(|(i, l)| {
+        let (k, v) = l.split_once('=').unwrap_or((l, "true"));
+        (k.trim() == "dangerously-allow-all-scripts").then(|| (i + 1, v.trim().trim_matches(['"', '\'']) == "true"))
+    });
+    last.last().filter(|(_, on)| *on).map(|(line, _)| {
+        hit(Sev::Medium, line, "npm-scripts-unblocked", "this project lets every package run its install script without asking (npm 12 blocks them by default)".into(), "delete the line and approve packages one by one: `npm install-scripts approve <pkg>`")
+    }).into_iter().collect()
+}
+
 pub fn check_instructions(text: &str) -> Vec<Hit> {
     let mut out = vec![];
     let rtl = text.chars().any(is_rtl);

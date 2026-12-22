@@ -16,6 +16,7 @@ HIGH   node_modules/left-padz/package.json:1  [install-disguised-code]  install 
 - install scripts that download code and run it, in sh, cmd, PowerShell, JavaScript or Python, or run a file disguised as a font or image
 - install scripts that read ssh, aws, gh or agent-login files and also use the network
 - install scripts that start an AI agent (`claude`, `gemini`, `codex`, ...) with approvals off, or change its settings, hooks or MCP servers
+- a project `.npmrc` that turns off npm 12's approval step, so scripts run without asking
 - agent instruction files inside packages (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, ...) with invisible text, hidden instructions or injection phrases
 
 One Rust binary, no network, never follows symlinks. macOS, Linux and Windows. Heuristics, not a verdict: see "What it cannot do".
@@ -104,6 +105,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 | `install-credential-egress` | HIGH | one install script both mentions a credential file (`.ssh`, `id_rsa`, `.aws/credentials`, `.git-credentials`, gh `hosts.yml`, agent login files) and makes network calls |
 | `install-disguised-code` | HIGH | an install script runs or `require`s a font, image or media file as code (`node fonts/x.woff2`) |
 | `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, evals a download, or saves one and runs it; the same with cmd and PowerShell (`iwr … \| iex`, `-enc` base64, `mshta`, `certutil`) |
+| `npm-scripts-unblocked` | MEDIUM | the project's own `.npmrc` has `dangerously-allow-all-scripts=true`, so npm 12 runs every install script without asking. The rest of the file, tokens included, is never printed |
 | `package-json-unparsed` | MEDIUM | a dependency's `package.json` could not be parsed, so its install scripts were not checked |
 | `dep-instructions-hidden-text` | HIGH | Unicode tag characters (U+E0000-E007F) or supplementary variation selectors in an instruction file: text a reader cannot see but a model can read |
 | `dep-instructions-bidi` | HIGH | bidi override/isolate controls in a file with no right-to-left text |
