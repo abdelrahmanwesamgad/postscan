@@ -215,6 +215,9 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
     }
 }
 
+/// Distance of a file reached only through the package.json: further than any real chain of loads.
+const LISTED: usize = 1_000_000;
+
 fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Report) {
     let mut any = false;
     let mut files: Vec<(String, String, usize)> = vec![]; // (path, how it is reached, loads in between), read in order while it grows
@@ -249,7 +252,13 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
     let mut seen = std::collections::HashSet::new();
     let (mut i, mut followed) = (0, 0);
     let mut deep = vec![];
-    while i < files.len() {
+    // scripts read their package.json for a version; the files it lists do not run because of that.
+    // They come last, so a file that is also really loaded is judged by that route.
+    let mut listed = vec![];
+    while i < files.len() || !listed.is_empty() {
+        if i == files.len() {
+            files.append(&mut listed);
+        }
         let (r, via, far) = files[i].clone();
         i += 1;
         let f = dir.join(&r);
@@ -295,14 +304,15 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
         }
         let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress"));
         ctx.push(rep, &f, hits, 0, &via);
-        deep.push((f, far_hits, via.clone()));
+        deep.push((f, far_hits, via.clone(), far >= LISTED));
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
-        files.extend(refs.into_iter().filter(|x| !seen.contains(x)).map(|x| (x, via.clone(), far + 1)));
+        let (to, far) = if r == "package.json" { (&mut listed, LISTED) } else { (&mut files, far + 1) };
+        to.extend(refs.into_iter().filter(|x| !seen.contains(x)).map(|x| (x, via.clone(), far)));
     }
-    for (f, mut hits, via) in deep {
-        for h in hits.iter_mut().filter(|_| followed > BIG) {
+    for (f, mut hits, via, only_listed) in deep {
+        for h in hits.iter_mut().filter(|_| only_listed || followed > BIG) {
             h.sev = Sev::Medium;
-            h.msg = format!("loaded by the install script, not known to run: {}", h.msg.replacen("install script ", "code that ", 1));
+            h.msg = format!("reachable from the install script, not known to run: {}", h.msg.replacen("install script ", "code that ", 1));
         }
         ctx.push(rep, &f, hits, 0, &via);
     }
