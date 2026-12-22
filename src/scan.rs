@@ -166,6 +166,11 @@ fn script_names(cmd: &str) -> Vec<&str> {
 fn quoted_refs(file: &str, text: &str) -> Vec<String> {
     let here = file.rsplit_once('/').map_or("", |(d, _)| d);
     let mut v = vec![];
+    if file.ends_with(".py") {
+        // `import helper`, `from lib.helper import x`
+        let modules = text.lines().filter_map(|l| l.trim_start().strip_prefix("import ").or_else(|| l.trim_start().strip_prefix("from ")));
+        v.extend(modules.filter_map(|m| m.split([' ', ',']).next()).filter_map(|m| inside(format!("{here}/{}.py", m.trim_start_matches('.').replace('.', "/")).trim_start_matches('/'))));
+    }
     let mut before = "";
     for t in text.split(['"', '\'', '`', '\n']) {
         let after_dir = std::mem::replace(&mut before, t).trim_end().trim_end_matches('+').trim_end().ends_with("__dirname");

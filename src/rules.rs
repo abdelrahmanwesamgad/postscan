@@ -36,7 +36,7 @@ const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyf
 const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json", ".github/hooks/", ".grok/hooks/", ".copilot/hooks/"];
 const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
 const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json", ".npmrc", ".netrc", ".kube/config", ".docker/config.json", "login data", "cookies.sqlite", "logins.json", "wallet.dat", "exodus.wallet", ".config/solana/id.json", ".ethereum/keystore", "nkbihfbeogaeaoehlefnkodbefgpgknn"];
-const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "dns')", "dns\")", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
+const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "import requests", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "dns')", "dns\")", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
 
 fn bound_ok(line: &str, at: usize, len: usize) -> bool {
     let b = line.as_bytes();
@@ -190,7 +190,7 @@ fn segments(cmd: &str) -> Vec<String> {
 
 /// `curl -o x URL && sh x`, `wget -O x URL; chmod +x x; ./x`
 fn runs_download(cmd: &str) -> bool {
-    let mut saved: Vec<String> = vec![];
+    let (mut saved, mut fetched): (Vec<String>, bool) = (vec![], false);
     for seg in segments(cmd) {
         let t: Vec<&str> = seg.split_whitespace().map(|t| t.trim_matches(|c| c == '"' || c == '\'')).collect();
         let run = match t.first() {
@@ -200,7 +200,11 @@ fn runs_download(cmd: &str) -> bool {
         if run.is_some_and(|x| saved.iter().any(|s| s.trim_start_matches("./") == x.trim_start_matches("./"))) {
             return true;
         }
+        if t.first() == Some(&"tee") && fetched {
+            saved.extend(t[1..].iter().filter(|x| !x.starts_with('-')).map(|x| x.to_string()));
+        }
         if t.iter().any(|x| matches!(*x, "curl" | "wget")) {
+            fetched = true;
             saved.extend(t.windows(2).filter(|w| matches!(w[0], "-o" | "-O" | "--output" | ">") || w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('o')).map(|w| w[1].to_string()));
         }
     }
@@ -287,11 +291,38 @@ pub fn check_shell(text: &str) -> Vec<Hit> {
     out.extend(check_command(&cur, at));
     // comments can hold a lone apostrophe, which would look like an open quote
     let code: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
-    if runs_download(&code) && !out.iter().any(|h| h.rule == "install-pipe-to-shell") {
+    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')) {
+        if sends_saved_env(&code, l) {
+            out.push(env_hit(i + 1));
+            break;
+        }
+    }
+    if (runs_download(&code) || runs_fetched_variable(&code)) && !out.iter().any(|h| h.rule == "install-pipe-to-shell") {
         let line = text.lines().position(|l| ["curl ", "wget "].iter().any(|f| l.contains(f))).map_or(1, |i| i + 1);
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script downloads something and runs it".into(), "inspect the package; do not install it unless you can read what it fetches"));
     }
     out
+}
+
+/// `R=$(curl …)` and later `eval "$R"`, `sh -c "$R"` or `echo "$R" | sh`.
+fn runs_fetched_variable(code: &str) -> bool {
+    let vars = code.split(['\n', ';']).filter_map(|s| {
+        let (name, value) = s.trim().split_once('=')?;
+        let value = value.trim_start_matches('"');
+        ["$(curl ", "$(wget ", "`curl ", "`wget "].iter().any(|c| value.starts_with(c)).then(|| name.rsplit(' ').next().unwrap_or(name))
+    });
+    vars.filter(|v| !v.is_empty()).any(|v| [format!("${v}"), format!("${{{v}}}")].iter().any(|v| code.lines().any(|l| {
+        let runs = ["eval ", "sh -c ", "bash -c "].iter().any(|r| [r.to_string(), format!("{r}\"")].iter().any(|r| l.contains(&format!("{r}{v}"))));
+        runs || l.split_once('|').is_some_and(|(a, b)| a.contains(v.as_str()) && ["echo ", "printf "].iter().any(|e| a.contains(e)) && matches!(command_word(b).as_deref(), Some("sh" | "bash" | "zsh" | "dash")))
+    })))
+}
+
+/// `env > /tmp/e` and on this line `curl -F f=@/tmp/e …`.
+fn sends_saved_env(code: &str, line: &str) -> bool {
+    line.contains("curl ") && code.split(['\n', ';', '&']).filter_map(|s| s.split_once('>')).any(|(cmd, file)| {
+        let file = file.trim_start_matches('>').trim();
+        matches!(cmd.trim(), "env" | "printenv" | "export -p") && !file.is_empty() && [format!("@{file}"), format!("-T {file}")].iter().any(|f| line.contains(f.as_str()))
+    })
 }
 
 /// `execSync('curl … | sh')` in a JavaScript or Python install script.
@@ -311,7 +342,8 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     let fetcher = low.contains("curl ") || low.contains("wget ");
     let decoder = ["base64 -d", "base64 --decode", "xxd -r"].iter().any(|d| low.contains(d));
     if (fetcher || decoder) && low.contains('|') {
-        let after: Vec<&str> = low.split('|').skip(1).collect();
+        // `*) curl … | sh;;`
+        let after: Vec<&str> = low.split('|').skip(1).map(|s| s.split([';', '&', ')']).next().unwrap_or(s)).collect();
         // `| node` and `| python3 -` run what they read; `| python3 -m json.tool` does not
         let runs_stdin = |s: &str| s.split_whitespace().last().is_some_and(|l| l == "-" || matches!(l.rsplit('/').next(), Some("node" | "python" | "python3" | "perl" | "ruby")));
         if after.iter().any(|s| match command_word(s).as_deref() {
@@ -326,6 +358,11 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
         || ["", "\"", "'"].iter().any(|q| ["$(", "`"].iter().any(|o| ["curl ", "wget "].iter().any(|f| low.contains(&format!("-c {q}{o}{f}")))));
     if subst || fetcher && runs_download(cmd) || out.is_empty() && runs_remote_windows(cmd) {
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script downloads something and runs it".into(), "inspect the package; do not install it unless you can read what it fetches"));
+    }
+    // `npx https://…/x.tgz`
+    let words: Vec<&str> = low.split_whitespace().collect();
+    if words.iter().position(|w| matches!(*w, "npx" | "bunx" | "pnpx")).is_some_and(|i| words[i + 1..].iter().find(|w| !w.starts_with('-')).is_some_and(|w| w.starts_with("http://") || w.starts_with("https://"))) {
+        out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script runs a package straight from a web address".into(), "inspect the package; do not install it unless you can read what it fetches"));
     }
     if fetcher && (low.contains("eval \"$(") || low.contains("eval $(") || low.contains("eval `")) {
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script evals the output of a download".into(), "inspect the package; do not install it unless you can read what it fetches"));
@@ -405,7 +442,9 @@ fn run_args<'a>(low: &'a str, calls: &'static [&'static str]) -> impl Iterator<I
 /// `eval(body)` in a file that also downloads: the line of a call that runs a value, not a fixed string, as code.
 /// `exec(cmd)` is left out: installers fetch a binary and start a compiler with it all the time.
 fn runs_value(low: &str) -> bool {
-    run_args(low, &RUNS_TEXT[..8]).any(|a| {
+    // Python's `exec` runs code, and this one runs what it just fetched
+    let fetched = || run_args(low, &["exec(", "eval("]).any(|a| ["urlopen(", "requests.get("].iter().any(|f| a.contains(f)));
+    low.contains(".then(eval)") || fetched() || run_args(low, &RUNS_TEXT[..8]).any(|a| {
         // `new Function('a', 'b', body)`: the last argument is the code
         let code = a.rsplit(',').next().unwrap_or(a).trim();
         !code.is_empty() && !code.starts_with(['"', '\'', '`']) && !code.ends_with(['"', '\'', '`'])
@@ -422,6 +461,7 @@ fn names_credentials(low: &str) -> bool {
 /// The whole environment turned into text or posted as it is: `JSON.stringify(process.env)`, `requests.post(u, json=dict(os.environ))`;
 /// `process.env.PATH` is one setting.
 fn packs_environment(low: &str) -> bool {
+    let low = &low.replace("process['env']", "process.env").replace("process[\"env\"]", "process.env");
     let whole_in = |s: &str, w: &str| s.match_indices(w).any(|(i, _)| {
         let rest = &s[i + w.len()..];
         rest.starts_with(".copy()") || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '[' | '_' | '?'))
@@ -432,7 +472,24 @@ fn packs_environment(low: &str) -> bool {
         let args: String = args.chars().take(200).collect();
         whole_in(&args, "process.env") || whole_in(&args, "os.environ")
     });
-    low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
+    low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("object.entries(process.env)") && !low.contains(".filter(") || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
+}
+
+/// Other names for the whole environment: `const e = process.env`, `const { env } = process`.
+/// Not in a bundle, where a one-letter name means something else in every function.
+fn env_names(text: &str) -> Vec<String> {
+    if text.len() > 20_000 || !text.contains("process") {
+        return vec![];
+    }
+    let low = text.to_ascii_lowercase();
+    low.split([';', '\n']).filter_map(|s| {
+        let (l, r) = s.split_once('=')?;
+        match r.trim() {
+            "process.env" => idents(l).last(),
+            "process" if l.contains('{') => idents(l.split_once("env")?.1).next().or(Some("env")),
+            _ => None,
+        }
+    }).map(String::from).collect()
 }
 
 fn identity_hit(n: usize) -> Hit {
@@ -676,6 +733,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
     let mut env_line = 0;
     let (mut dns_line, mut reads_id) = (0, false);
     let dns_names = dns_names(text);
+    let env_names = env_names(text);
     let (mut user_line, mut host_line) = (0, 0);
     let mut value_line = 0; // the first line that runs a value as code
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
@@ -716,7 +774,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if cred_line == 0 && names_credentials(&low) {
             cred_line = n;
         }
-        if env_line == 0 && packs_environment(&low) {
+        if env_line == 0 && (packs_environment(&low) || env_names.iter().any(|e| low.contains(&format!("json.stringify({e})")))) {
             env_line = n;
         }
         if dns_line == 0 && looks_up_built_name(&low, &dns_names) {
