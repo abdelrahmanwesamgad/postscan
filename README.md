@@ -38,6 +38,12 @@ curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/postscan/rel
 shasum -a 256 -c postscan-$t.tar.gz.sha256 && tar -xzf postscan-$t.tar.gz && ./postscan --version
 ```
 
+Then put it on your PATH, so `postscan scan path/to/project` works from any folder:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo mv postscan /usr/local/bin/
+```
+
 Windows (PowerShell):
 
 ```powershell
@@ -45,6 +51,8 @@ $f = "postscan-x86_64-pc-windows-gnu.tar.gz"
 curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/postscan/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/postscan/releases/latest/download/$f.sha256"
 if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\postscan.exe --version } else { "checksum does not match" }
 ```
+
+Run it from that folder as `.\postscan.exe`, or move it to a folder on your PATH.
 
 With [Rust](https://rustup.rs), on any of them:
 
