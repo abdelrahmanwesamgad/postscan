@@ -472,15 +472,58 @@ fn sends_identity(low: &str, n: usize) -> Option<Hit> {
 }
 
 /// A DNS lookup of a name put together from parts, `dns.lookup(data + '.x.com')`: the name itself carries the data out.
-fn looks_up_built_name(low: &str) -> bool {
+fn looks_up_built_name(low: &str, names: &DnsNames) -> bool {
     const LOOKUPS: &[&str] = &["dns.lookup(", "dns.resolve", "dns').lookup(", "dns\").lookup(", "dns').resolve", "dns\").resolve", "dns.promises.", "gethostbyname(", "getaddrinfo("];
-    LOOKUPS.iter().any(|c| low.match_indices(c).any(|(i, _)| {
+    let own_name = |i: usize| !low[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+    let known = LOOKUPS.iter().flat_map(|c| low.match_indices(c));
+    let renamed = names.calls.iter().flat_map(|c| low.match_indices(c.as_str())).filter(|(i, _)| own_name(*i));
+    known.chain(renamed).any(|(i, c)| {
         let r = &low[i + c.len()..];
         let a = if c.ends_with('(') { r } else { r.split_once('(').map_or("", |x| x.1) };
         // the name is everything before the callback
         let name = a.split("=>").next().unwrap_or(a).split("function").next().unwrap_or(a);
         name.contains('+') || name.contains("${") || name.starts_with("f'") || name.starts_with("f\"")
-    }))
+            || name.split([',', ')']).next().is_some_and(|v| names.built.contains(v.trim()))
+    })
+}
+
+/// What a script calls the DNS functions (`const {lookup: l} = require('dns')`), and its variables that hold a built host name.
+#[derive(Default)]
+struct DnsNames {
+    calls: Vec<String>,
+    built: std::collections::HashSet<String>,
+}
+
+fn dns_names(text: &str) -> DnsNames {
+    let mut out = DnsNames::default();
+    let low = text.to_ascii_lowercase();
+    if !low.contains("dns") && !low.contains("gethostbyname") && !low.contains("getaddrinfo") {
+        return out;
+    }
+    for s in low.lines().flat_map(|l| l.split(';')) {
+        let module = ["'dns'", "\"dns\"", "'node:dns'", "\"node:dns\"", "dns/promises"].iter().any(|m| s.contains(m));
+        if module && (s.contains("require(") || s.contains("import")) {
+            let left = s.split_once('=').map(|x| x.0).or_else(|| s.split_once(" from ").map(|x| x.0)).unwrap_or("");
+            if let Some((_, list)) = left.split_once('{') {
+                for item in list.split(',') {
+                    let (Some(from), Some(to)) = (idents(item).next(), idents(item).last()) else { continue };
+                    if from.starts_with("lookup") || from.starts_with("resolve") && from != "resolver" {
+                        out.calls.push(format!("{to}("));
+                    } else if from == "promises" {
+                        out.calls.extend([format!("{to}.lookup("), format!("{to}.resolve")]);
+                    }
+                }
+            } else if let Some(to) = idents(left).last() {
+                out.calls.extend([format!("{to}.lookup("), format!("{to}.resolve"), format!("{to}.promises.")]);
+            }
+        } else if let Some((l, v)) = s.split_once('=') {
+            // `h + '.x.com'`, `${h}.x.com`, f'{h}.x.com'
+            if ["+ '.", "+ \".", "+'.", "+\".", "}."].iter().any(|g| v.contains(g)) && !v.contains("=>") {
+                out.built.extend(idents(l.split(':').next().unwrap_or("")).last().map(String::from));
+            }
+        }
+    }
+    out
 }
 
 /// Reads something about this computer or its user.
@@ -622,6 +665,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
     let (mut cred_line, mut has_net) = (0usize, false);
     let mut env_line = 0;
     let (mut dns_line, mut reads_id) = (0, false);
+    let dns_names = dns_names(text);
     let (mut user_line, mut host_line) = (0, 0);
     let mut value_line = 0; // the first line that runs a value as code
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
@@ -665,7 +709,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if env_line == 0 && packs_environment(&low) {
             env_line = n;
         }
-        if dns_line == 0 && looks_up_built_name(&low) {
+        if dns_line == 0 && looks_up_built_name(&low, &dns_names) {
             dns_line = n;
         }
         reads_id |= reads_identity(&low);
