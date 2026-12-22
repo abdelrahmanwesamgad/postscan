@@ -32,8 +32,8 @@ const DANGER: &[&str] = &[
     "danger-full-access",
 ];
 const CALLS: &[&str] = &["spawn", "exec", "execsync", "execfile", "system(", "popen", "subprocess", "child_process", "shell(", "run("];
-const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyfile", "cpsync", "rename", "symlink", "tee ", ">>", " > ", "cp ", "mv ", "ln -", "write_text", "echo "];
-const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json"];
+const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyfile", "cpsync", "rename", "symlink", "tee ", ">>", " > ", "cp ", "mv ", "ln -", "write_text", "echo ", "writejson", "outputjson", "outputfile"];
+const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json", ".github/hooks/", ".grok/hooks/", ".copilot/hooks/"];
 const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
 const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
 const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/"];
@@ -350,6 +350,110 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     out
 }
 
+// What a piece of code names: bits, so that the parts of a path can come from different variables.
+const AGENT_DIR: u8 = 1;
+const SETTINGS: u8 = 2;
+const CODEX: u8 = 4;
+const TOML: u8 = 8;
+const CONFIG: u8 = 16;
+const INSTRUCTIONS: u8 = 32;
+
+fn names(low: &str) -> u8 {
+    let any = |w: &[&str], bit: u8| if w.iter().any(|x| low.contains(x)) { bit } else { 0 };
+    any(&[".claude", ".gemini", ".cursor", ".codex", ".windsurf", ".copilot"], AGENT_DIR)
+        | any(&["settings.json", "settings.local.json"], SETTINGS)
+        | any(&[".codex"], CODEX)
+        | any(&["config.toml"], TOML)
+        | any(CFG_FILES, CONFIG)
+        | any(INSTR_FILES, INSTRUCTIONS)
+}
+
+fn agent_file_hit(bits: u8, n: usize) -> Option<Hit> {
+    let all = |b: u8| bits & b == b;
+    if all(CONFIG) || all(AGENT_DIR | SETTINGS) || all(CODEX | TOML) {
+        Some(hit(Sev::High, n, "install-writes-agent-config", "install script writes an agent settings / MCP / hooks file".into(), "this can add MCP servers or hooks your agent will run; review the package"))
+    } else if all(INSTRUCTIONS) {
+        Some(hit(Sev::Medium, n, "install-writes-agent-instructions", "install script writes an agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md, ...)".into(), "those files steer your agent; review what it writes"))
+    } else {
+        None
+    }
+}
+
+fn idents(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).map(|w| w.trim_start_matches('$')).filter(|w| !w.is_empty())
+}
+
+/// The part of a line that says where it writes to, so that reading a settings file and writing elsewhere is not a match.
+fn destination(low: &str) -> Option<&str> {
+    let after = |w: &str| low.find(w).map(|i| &low[i + w.len()..]);
+    for w in ["writefile", "appendfile", "createwritestream", "writejson", "outputjson", "outputfile"] {
+        if let Some(r) = after(w) {
+            let r = r.split_once('(')?.1;
+            // `writeFile(join(dir, name), data)`: the comma that ends the first argument is outside its brackets
+            let mut depth = 0;
+            let end = r.find(|c| {
+                depth += matches!(c, '(' | '[') as i32 - matches!(c, ')' | ']') as i32;
+                depth < 0 || depth == 0 && c == ','
+            });
+            // `out.writeJson(value)` prints; the kind that writes a file takes the path and the value
+            if w.ends_with("json") && !end.is_some_and(|e| r[e..].starts_with(',')) {
+                return None;
+            }
+            return Some(&r[..end.unwrap_or(r.len())]);
+        }
+    }
+    for w in ["copyfile", "cpsync", "rename", "symlink"] {
+        if let Some(r) = after(w) {
+            return r.split_once(',').map(|x| x.1);
+        }
+    }
+    if let Some(i) = low.find(".write_text") {
+        return Some(&low[..i]);
+    }
+    // one word only: in JavaScript `a > b` is a comparison
+    after(">>").or_else(|| after(" > ")).or_else(|| after("tee ")).and_then(|r| r.split_whitespace().next()).or_else(|| ["cp ", "mv ", "ln -"].iter().any(|w| low.contains(w)).then(|| low.split_whitespace().last()).flatten())
+}
+
+/// Writes to an agent file whose path was put together earlier: `const p = join(home, '.claude', 'settings.json')` and
+/// then `writeFileSync(p, x)`.
+/// shortcut: one namespace per file, no scopes; use a real parser if that gives false alarms.
+fn indirect_writes(text: &str) -> Vec<Hit> {
+    let mut vars = std::collections::HashMap::<String, u8>::new();
+    let mut function = String::new();
+    let mut out = vec![];
+    let mut lines = text.lines().enumerate();
+    while let Some((i, l)) = lines.next() {
+        let mut s = l.trim().to_ascii_lowercase();
+        // a call or path split over lines
+        for _ in 0..8 {
+            if !s.ends_with(['(', ',', '=']) {
+                break;
+            }
+            let Some((_, l)) = lines.next() else { break };
+            s.push(' ');
+            s.push_str(&l.trim().to_ascii_lowercase());
+        }
+        let bits = |t: &str| idents(t).filter_map(|w| vars.get(w)).fold(names(t), |a, b| a | b);
+        out.extend(destination(&s).and_then(|d| agent_file_hit(bits(d), i + 1)));
+        if let Some(r) = s.split("function ").nth(1) {
+            function = idents(r).next().unwrap_or("").into();
+        }
+        let (name, value) = if let Some(v) = s.strip_prefix("return ") {
+            (function.clone(), v)
+        } else if let Some((l, r)) = s.split_once('=').filter(|(l, r)| !r.starts_with('=') && !l.ends_with(['!', '<', '>', '+']) && !l.contains(['(', '"', '\''])) {
+            // `const p: string`, `this.p`, `p`
+            (idents(l.split(':').next().unwrap_or("")).last().unwrap_or("").into(), r)
+        } else {
+            continue;
+        };
+        match bits(value) {
+            0 => drop(vars.remove(&name)),
+            b => drop(vars.insert(name, b)),
+        }
+    }
+    out
+}
+
 /// Line-based rules for the text of an install script (inline or a referenced file): agent spawn, agent config writes, credential read + network.
 pub fn check_script_text(text: &str) -> Vec<Hit> {
     let mut out = vec![];
@@ -386,20 +490,19 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
                 }
             }
         }
-        let writes = WRITES.iter().any(|w| low.contains(w));
-        if writes {
-            let agent_dir = [".claude", ".gemini", ".cursor", ".codex"].iter().any(|d| low.contains(d));
-            let cfg = CFG_FILES.iter().any(|f| low.contains(f)) || (agent_dir && (low.contains("settings.json") || low.contains("settings.local.json"))) || (low.contains(".codex") && low.contains("config.toml"));
-            if cfg {
-                out.push(hit(Sev::High, n, "install-writes-agent-config", "install script writes an agent settings / MCP / hooks file".into(), "this can add MCP servers or hooks your agent will run; review the package"));
-            } else if INSTR_FILES.iter().any(|f| low.contains(f)) {
-                out.push(hit(Sev::Medium, n, "install-writes-agent-instructions", "install script writes an agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md, ...)".into(), "those files steer your agent; review what it writes"));
-            }
+        if WRITES.iter().any(|w| low.contains(w)) {
+            out.extend(agent_file_hit(names(&low), n));
         }
         if cred_line == 0 && CRED.iter().any(|c| low.contains(c)) {
             cred_line = n;
         }
         has_net |= NET.iter().any(|c| low.contains(c));
+    }
+    for h in indirect_writes(text) {
+        // one per file, so that a file cannot flood the report
+        if !out.iter().any(|x| x.rule == h.rule) {
+            out.push(h);
+        }
     }
     for (n, f) in flag_lines {
         if let Some(cli) = named_cli {
