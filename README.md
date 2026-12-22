@@ -80,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm ci --ignore-scripts   # install without running anything first
-      - uses: abdelrahmanwesamgad/postscan@ae08f3360ffc3ac05032d0a5c21c6f4c58663b63 # v0.1.12
+      - uses: abdelrahmanwesamgad/postscan@bcf380115f9e3f84d3a8bc59b81be9a34891852c # v0.1.13
 ```
 
 The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
@@ -117,6 +117,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 | `install-ai-agent-unattended` | HIGH | an install script (inline, or a `.js/.mjs/.cjs/.sh/.py` file it names) runs an AI agent CLI together with a no-approval / no-sandbox flag |
 | `install-ai-agent-spawn` | MEDIUM | an install script launches an AI agent CLI (command word, `npx`/`pnpm dlx` of its package, `sh -c '...'`, or a quoted CLI name next to `spawn`/`exec`/`subprocess`) |
 | `install-writes-agent-config` | HIGH | a line in an install script writes (or appends to, copies to) `.mcp.json`, `.claude.json`, hooks files, or `settings.json` under `.claude`/`.gemini`/`.cursor`/`.codex`, or `.codex/config.toml`, or the hook folders of Copilot and Grok Build. The path may be built in variables on earlier lines |
+| `install-hidden-code` | HIGH | an install script or command decodes base64, hex or character codes and runs the result (`eval(atob(…))`, `new Function(…)`, `… \| base64 -d \| sh`), also when the text goes through a variable first |
 | `install-writes-agent-instructions` | MEDIUM | same, for `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules`, ... (scaffolding tools do this on purpose; check it is the tool you wanted) |
 | `install-credential-egress` | HIGH | one install script both mentions a credential file (`.ssh`, `id_rsa`, `.aws/credentials`, `.git-credentials`, gh `hosts.yml`, agent login files) and makes network calls |
 | `install-disguised-code` | HIGH | an install script runs or `require`s a font, image or media file as code (`node fonts/x.woff2`) |
@@ -136,7 +137,7 @@ Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (de
 ## What it cannot do (honest limits)
 
 - **It is not a malware scanner.** It does not know which packages are malicious. A clean run means none of these specific patterns matched, nothing more.
-- **Obfuscation defeats it.** Scripts that build the CLI name or flag at runtime (`"cl" + "aude"`), base64/eval payloads, minified or bundled install scripts, and downloads that happen in a second stage are not seen. JSON `\uXXXX` escapes in `package.json` are decoded, JavaScript string escapes in script files are not.
+- **Obfuscation defeats it.** Text joined on one line (`"cl" + "aude"`) and the common ways to run base64 or hex are seen. Custom decoders, text built up over several lines, minified or bundled install scripts, and code that JavaScript downloads and then runs are not. JSON `\uXXXX` escapes in `package.json` are decoded, JavaScript string escapes in script files are not.
 - **Only npm-style layouts.** No pip/`setup.py`, Cargo `build.rs`, Go, Ruby or Maven. No `.npm/_cacache`. Yarn Plug'n'Play zip caches are not read.
 - **It follows files by their names in the text.** From a lifecycle command it follows `npm run`/`yarn`/`run-s` scripts with their `pre` and `post` scripts, `cd`, relative `require`/`import`, quoted script file names, shell scripts (also without an extension) and `binding.gyp`, up to 5,000 files per package. A file name that is built at runtime, or code inside another package that the script loads, is not followed. `prepare` is not scanned (npm runs it for git dependencies and in your own project, not for registry packages).
 - **It scans what is on disk after install**, so with npm 11 or older it tells you what already ran if you installed without `--ignore-scripts`. Run it after `npm install --ignore-scripts` to check before enabling scripts. It cannot read packages you have not downloaded.

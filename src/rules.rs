@@ -302,14 +302,15 @@ fn check_embedded(line: &str, n: usize) -> impl Iterator<Item = Hit> + '_ {
     if line.len() < 4000 && line.to_ascii_lowercase().contains("powershell") {
         cmds.push(cmds.iter().skip(1).step_by(2).map(|s| format!("{s} ")).collect());
     }
-    cmds.into_iter().filter(|s| s.len() > 8).flat_map(move |s| check_command(&s, n)).filter(|h| h.rule == "install-pipe-to-shell").take(1)
+    cmds.into_iter().filter(|s| s.len() > 8).flat_map(move |s| check_command(&s, n)).filter(|h| matches!(h.rule, "install-pipe-to-shell" | "install-hidden-code")).take(1)
 }
 
 fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     let mut out = vec![];
     let low = cmd.to_ascii_lowercase();
     let fetcher = low.contains("curl ") || low.contains("wget ");
-    if fetcher && low.contains('|') {
+    let decoder = ["base64 -d", "base64 --decode", "xxd -r"].iter().any(|d| low.contains(d));
+    if (fetcher || decoder) && low.contains('|') {
         let after: Vec<&str> = low.split('|').skip(1).collect();
         // `| node` and `| python3 -` run what they read; `| python3 -m json.tool` does not
         let runs_stdin = |s: &str| s.split_whitespace().last().is_some_and(|l| l == "-" || matches!(l.rsplit('/').next(), Some("node" | "python" | "python3" | "perl" | "ruby")));
@@ -318,7 +319,7 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
             Some("node" | "python" | "python3" | "perl" | "ruby") => runs_stdin(s),
             _ => false,
         }) {
-            out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script pipes a download into a shell".into(), "inspect the package; do not install it unless you can read what it fetches"));
+            out.push(if !fetcher { hidden_hit(line) } else { hit(Sev::High, line, "install-pipe-to-shell", "install script pipes a download into a shell".into(), "inspect the package; do not install it unless you can read what it fetches") });
         }
     }
     let subst = ["<(curl ", "<(wget "].iter().any(|x| low.contains(x))
@@ -328,6 +329,10 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     }
     if fetcher && (low.contains("eval \"$(") || low.contains("eval $(") || low.contains("eval `")) {
         out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script evals the output of a download".into(), "inspect the package; do not install it unless you can read what it fetches"));
+    }
+    // `node -e "eval(atob('...'))"`
+    if depth == 0 && !out.iter().any(|h| h.rule == "install-hidden-code") {
+        out.extend(indirect_writes(cmd).into_iter().filter(|h| h.rule == "install-hidden-code").take(1).map(|h| Hit { line, ..h }));
     }
     for seg in segments(cmd) {
         let Some(w) = command_word(&seg) else { continue };
@@ -357,6 +362,60 @@ const CODEX: u8 = 4;
 const TOML: u8 = 8;
 const CONFIG: u8 = 16;
 const INSTRUCTIONS: u8 = 32;
+const DECODED: u8 = 64;
+
+/// Turns base64, hex or character codes back into text.
+fn decodes(low: &str) -> bool {
+    low.contains("atob(") || low.contains("b64decode(") || low.contains("fromcharcode(") || low.contains("from(") && ["'base64'", "\"base64\"", "`base64`", "'hex'", "\"hex\"", "`hex`"].iter().any(|e| low.contains(e))
+}
+
+/// Calls that run a string as code or as a command.
+const RUNS_TEXT: &[&str] = &["eval(", "eval)(", "new function(", "runinthiscontext(", "runinnewcontext(", "runincontext(", "new vm.script(", "._compile(", "exec(", "execsync("];
+
+/// The start of the arguments of every such call.
+fn run_args(low: &str) -> impl Iterator<Item = &str> {
+    RUNS_TEXT.iter().flat_map(move |w| {
+        low.match_indices(w).filter_map(move |(i, _)| {
+            // `medieval(`, `page.eval(` and `regex.exec(` are other functions
+            let before = low[..i].chars().next_back();
+            if matches!(*w, "eval(" | "exec(") && before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')) {
+                return None;
+            }
+            let r = &low[i + w.len()..];
+            let mut end = r.len().min(400);
+            while !r.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut depth = 1;
+            Some(&r[..r[..end].find(|c| {
+                depth += matches!(c, '(') as i32 - matches!(c, ')') as i32;
+                depth == 0
+            }).unwrap_or(end)])
+        })
+    })
+}
+
+fn hidden_hit(n: usize) -> Hit {
+    hit(Sev::High, n, "install-hidden-code", "install script runs code that is hidden as base64, hex or character codes".into(), "honest packages do not hide their install code; do not install it unless you decode and read it")
+}
+
+/// Shortens encoded data, so that what follows it (`..., 'base64')`) is near the call.
+fn without_blobs(s: &str) -> String {
+    let mut out = String::new();
+    let mut run = 0;
+    for c in s.chars() {
+        run = if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_') { run + 1 } else { 0 };
+        if run <= 64 {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `'.cla' + 'ude'` is `'.claude'`.
+fn join_strings(text: &str) -> String {
+    ["' + '", "'+'", "\" + \"", "\"+\"", "` + `", "`+`"].iter().fold(text.to_string(), |t, p| if t.contains(p) { t.replace(p, "") } else { t })
+}
 
 fn names(low: &str) -> u8 {
     let any = |w: &[&str], bit: u8| if w.iter().any(|x| low.contains(x)) { bit } else { 0 };
@@ -366,6 +425,7 @@ fn names(low: &str) -> u8 {
         | any(&["config.toml"], TOML)
         | any(CFG_FILES, CONFIG)
         | any(INSTR_FILES, INSTRUCTIONS)
+        | if decodes(low) { DECODED } else { 0 }
 }
 
 fn agent_file_hit(bits: u8, n: usize) -> Option<Hit> {
@@ -415,15 +475,15 @@ fn destination(low: &str) -> Option<&str> {
 }
 
 /// Writes to an agent file whose path was put together earlier: `const p = join(home, '.claude', 'settings.json')` and
-/// then `writeFileSync(p, x)`.
+/// then `writeFileSync(p, x)`. The same for hidden code: `const c = atob('...')` and then `eval(c)`.
 /// shortcut: one namespace per file, no scopes; use a real parser if that gives false alarms.
 fn indirect_writes(text: &str) -> Vec<Hit> {
     let mut vars = std::collections::HashMap::<String, u8>::new();
     let mut function = String::new();
     let mut out = vec![];
-    let mut lines = text.lines().enumerate();
+    let mut lines = text.lines().enumerate().flat_map(|(i, l)| l.split(';').map(move |s| (i, s)));
     while let Some((i, l)) = lines.next() {
-        let mut s = l.trim().to_ascii_lowercase();
+        let mut s = without_blobs(l.trim()).to_ascii_lowercase();
         // a call or path split over lines
         for _ in 0..8 {
             if !s.ends_with(['(', ',', '=']) {
@@ -431,9 +491,12 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
             }
             let Some((_, l)) = lines.next() else { break };
             s.push(' ');
-            s.push_str(&l.trim().to_ascii_lowercase());
+            s.push_str(&without_blobs(l.trim()).to_ascii_lowercase());
         }
         let bits = |t: &str| idents(t).filter_map(|w| vars.get(w)).fold(names(t), |a, b| a | b);
+        if run_args(&s).any(|a| bits(a) & DECODED != 0 || a.matches("\\x").count() >= 8 || a.starts_with("function(p,a,c,k")) {
+            out.push(hidden_hit(i + 1));
+        }
         out.extend(destination(&s).and_then(|d| agent_file_hit(bits(d), i + 1)));
         if let Some(r) = s.split("function ").nth(1) {
             function = idents(r).next().unwrap_or("").into();
@@ -456,6 +519,7 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
 
 /// Line-based rules for the text of an install script (inline or a referenced file): agent spawn, agent config writes, credential read + network.
 pub fn check_script_text(text: &str) -> Vec<Hit> {
+    let text = &join_strings(text);
     let mut out = vec![];
     let (mut cred_line, mut has_net) = (0usize, false);
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`

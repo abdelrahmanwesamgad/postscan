@@ -96,8 +96,12 @@ fn node_targets(dir: &Path, t: &str) -> Vec<String> {
 
 const EXTS: [&str; 11] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".sh", ".bash", ".py"];
 
+/// `binding.gyp` and the files it includes.
+fn is_gyp(f: &str) -> bool {
+    f.ends_with(".gyp") || f.ends_with(".gypi")
+}
 fn has_ext(f: &str) -> bool {
-    f == "binding.gyp" || EXTS.iter().any(|e| f.ends_with(e))
+    is_gyp(f) || EXTS.iter().any(|e| f.ends_with(e))
 }
 /// By extension; without one, by the `#!` line, else anything that does not look like JavaScript.
 fn is_shell(f: &str, text: &str) -> bool {
@@ -288,7 +292,7 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
         } else {
             refs = quoted_refs(&r, &text);
         }
-        if r == "binding.gyp" {
+        if is_gyp(&r) {
             for (i, l) in text.lines().enumerate() {
                 // `<!(cmd)` and `<!@(cmd)` run while the file is read
                 for c in l.split("<!").skip(1) {
@@ -298,11 +302,14 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
                     refs.extend(script_refs(dir, "", c));
                 }
                 for c in l.split(['"', '\'']) {
+                    if is_gyp(c) {
+                        refs.extend(inside(format!("{here}/{c}").trim_start_matches('/')));
+                    }
                     hits.extend(rules::check_command(c, i + 1));
                 }
             }
         }
-        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress"));
+        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress" | "install-hidden-code"));
         ctx.push(rep, &f, hits, 0, &via);
         deep.push((f, far_hits, via.clone(), far >= LISTED));
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };

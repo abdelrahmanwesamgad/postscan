@@ -1,6 +1,6 @@
 [package]
 name = "postscan"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 description = "Read-only scan of node_modules for install scripts that launch or tamper with AI coding agents, and for agent instruction files with hidden or injected directives"
 license = "MIT"

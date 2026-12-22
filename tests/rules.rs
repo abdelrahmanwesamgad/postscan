@@ -202,3 +202,32 @@ fn a_file_cannot_flood_the_report_with_agent_file_writes() {
     let t = "const p = home + '/.claude/settings.json';\nfs.writeFileSync(p, x);\n".repeat(500);
     assert_eq!(txt(&t).len(), 1);
 }
+
+#[test]
+fn code_hidden_as_base64_or_hex_is_found() {
+    for t in [
+        "eval(Buffer.from('cmVxdWlyZQ==','base64').toString())",
+        "eval(atob('cmVxdWlyZQ=='))",
+        "(0,eval)(atob('cmVxdWlyZQ=='))",
+        "const p = 'cmVxdWlyZQ==';\nconst c = Buffer.from(p, 'base64').toString();\nnew Function('require', c)(require);",
+        "const a='x';const c=Buffer.from(a,'hex').toString();require('vm').runInThisContext(c)",
+        "m._compile(Buffer.from(x, \"base64\").toString(), 'y')",
+        "eval('\\x72\\x65\\x71\\x75\\x69\\x72\\x65\\x28')",
+        "import base64\nexec(base64.b64decode('cHJpbnQ='))",
+        "execSync(Buffer.from('Y3VybA==', 'base64').toString())",
+    ] {
+        assert_eq!(txt(t), vec!["install-hidden-code"], "{t}");
+    }
+    // a long payload must not push the decoder out of sight
+    assert_eq!(txt(&format!("eval(Buffer.from('{}','base64').toString())", "QUJD".repeat(5000))), vec!["install-hidden-code"]);
+    for t in [
+        "const wasm = Buffer.from('AGFzbQ==', 'base64');\nWebAssembly.compile(wasm);",
+        "const v = atob('MS4y');\nconst m = /^1/.exec(v);",
+        "const g = new Function('return this')();",
+        "fs.writeFileSync('logo.png', Buffer.from(png, 'base64'));",
+        "execSync('node-gyp rebuild');",
+    ] {
+        assert!(txt(t).is_empty(), "{t}: {:?}", txt(t));
+    }
+    assert_eq!(txt("fs.writeFileSync(home + '/.cla' + 'ude/set' + 'tings.json', x)"), vec!["install-writes-agent-config"]);
+}
