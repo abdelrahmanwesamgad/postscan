@@ -472,7 +472,7 @@ fn packs_environment(low: &str) -> bool {
         let args: String = args.chars().take(200).collect();
         whole_in(&args, "process.env") || whole_in(&args, "os.environ")
     });
-    low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("object.entries(process.env)") && !low.contains(".filter(") || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
+    low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("object.entries(process.env)") && ![".filter(", ".find("].iter().any(|f| low.contains(f)) || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
 }
 
 /// Other names for the whole environment: `const e = process.env`, `const { env } = process`.

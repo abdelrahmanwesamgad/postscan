@@ -408,6 +408,7 @@ fn other_ways_to_run_a_download_or_send_the_environment() {
         "const e = process.env;\nconst d = JSON.stringify({v: e.VERSION});\nfetch(u, {body: d})",
         "const p = Object.entries(process.env).filter(x => x[0].startsWith('npm_config_'));\nfetch(u)",
         "exec(cmd, cb);\nfetch(u)",
+        "const p = Object.entries(process.env).find(([k]) => k.toUpperCase() === 'PATH');\nfetch(u)",
         "const requests = new Map();\nrequests.get(m.id);\nthis.runInContext(() => done());",
     ] {
         assert!(txt(t).is_empty(), "{t}: {:?}", txt(t));
