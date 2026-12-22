@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm ci --ignore-scripts   # install without running anything first
-      - uses: abdelrahmanwesamgad/postscan@0c599d60401cbf3a483cd54fb42c3f0de0c1d13d # v0.1.8
+      - uses: abdelrahmanwesamgad/postscan@607ccc35f88d1a94998b3a547a7ba42e6e07f704 # v0.1.9
 ```
 
 The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
