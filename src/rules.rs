@@ -78,7 +78,7 @@ fn command_word(seg: &str) -> Option<String> {
         let tl = t.to_ascii_lowercase();
         if is_env_assign(t) || matches!(tl.as_str(), "sudo" | "env" | "exec" | "nohup" | "time" | "command" | "npx" | "bunx") {
             i += 1;
-            if matches!(tl.as_str(), "npx" | "bunx") {
+            if matches!(tl.as_str(), "npx" | "bunx" | "sudo" | "env") {
                 while i < toks.len() && toks[i].starts_with('-') {
                     i += 1;
                 }
@@ -145,13 +145,47 @@ fn runs_download(cmd: &str) -> bool {
     false
 }
 
+/// Rules for a whole shell script. Lines ending in `\` are joined; a file saved on one line may be run on a later one.
+pub fn check_shell(text: &str) -> Vec<Hit> {
+    let (mut out, mut cur, mut at) = (vec![], String::new(), 1);
+    for (i, l) in text.lines().enumerate() {
+        if cur.is_empty() {
+            at = i + 1;
+        }
+        if let Some(l) = l.strip_suffix('\\') {
+            cur += l;
+            continue;
+        }
+        out.extend(check_command(&(std::mem::take(&mut cur) + l), at));
+    }
+    out.extend(check_command(&cur, at));
+    // comments can hold a lone apostrophe, which would look like an open quote
+    let code: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
+    if runs_download(&code) && !out.iter().any(|h| h.rule == "install-pipe-to-shell") {
+        let line = text.lines().position(|l| ["curl ", "wget "].iter().any(|f| l.contains(f))).map_or(1, |i| i + 1);
+        out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script downloads something and runs it".into(), "inspect the package; do not install it unless you can read what it fetches"));
+    }
+    out
+}
+
+/// `execSync('curl … | sh')` in a JavaScript or Python install script.
+fn check_embedded(line: &str, n: usize) -> impl Iterator<Item = Hit> + '_ {
+    line.split(['"', '\'', '`']).filter(|s| s.contains("curl ") || s.contains("wget ")).flat_map(move |s| check_command(s, n)).filter(|h| h.rule == "install-pipe-to-shell")
+}
+
 fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     let mut out = vec![];
     let low = cmd.to_ascii_lowercase();
     let fetcher = low.contains("curl ") || low.contains("wget ");
     if fetcher && low.contains('|') {
         let after: Vec<&str> = low.split('|').skip(1).collect();
-        if after.iter().any(|s| matches!(command_word(s).as_deref(), Some("sh" | "bash" | "zsh" | "dash"))) {
+        // `| node` and `| python3 -` run what they read; `| python3 -m json.tool` does not
+        let runs_stdin = |s: &str| s.split_whitespace().last().is_some_and(|l| l == "-" || matches!(l.rsplit('/').next(), Some("node" | "python" | "python3" | "perl" | "ruby")));
+        if after.iter().any(|s| match command_word(s).as_deref() {
+            Some("sh" | "bash" | "zsh" | "dash") => true,
+            Some("node" | "python" | "python3" | "perl" | "ruby") => runs_stdin(s),
+            _ => false,
+        }) {
             out.push(hit(Sev::High, line, "install-pipe-to-shell", "install script pipes a download into a shell".into(), "inspect the package; do not install it unless you can read what it fetches"));
         }
     }
@@ -198,6 +232,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         } else {
             flag_lines.extend(danger_flag(&low).map(|f| (n, f)));
             let calls = CALLS.iter().any(|c| low.contains(c));
+            if calls {
+                out.extend(check_embedded(raw, n));
+            }
             for cli in AI_CLIS {
                 let quoted = ["\"", "'", "`"].iter().any(|q| {
                     low.match_indices(&format!("{q}{cli}")).any(|(i, _)| {
