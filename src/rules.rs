@@ -589,10 +589,15 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
             (function.clone(), v)
         } else if let Some((l, r)) = s.split_once('=').filter(|(l, r)| !r.starts_with('=') && !l.ends_with(['!', '<', '>', '+']) && !l.contains(['(', '"', '\''])) {
             // `const p: string`, `this.p`, `p`
-            (idents(l.split(':').next().unwrap_or("")).last().unwrap_or("").into(), r)
+            // `bytes[i / 2] = …` sets `bytes`
+            (idents(l.split([':', '[']).next().unwrap_or("")).last().unwrap_or("").into(), r)
         } else {
             continue;
         };
+        // a number is not a variable, and in a bundle `this` is a different object on every other line
+        if name.is_empty() || name == "this" || name.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
         match bits(value) {
             0 => drop(vars.remove(&name)),
             b => drop(vars.insert(name, b)),

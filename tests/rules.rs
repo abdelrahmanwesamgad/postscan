@@ -336,3 +336,9 @@ fn details_of_this_computer_sent_out_are_found() {
         assert!(txt(t).is_empty(), "{t}: {:?}", txt(t));
     }
 }
+
+#[test]
+fn a_number_is_not_a_variable_that_holds_decoded_text() {
+    assert!(txt("b[i / 2] = atob(x);\nconst r = y.slice(0, 2);\nnew Function('a', r)();").is_empty());
+    assert_eq!(txt("b[i / 2] = atob(x);\neval(b.join(''));"), vec!["install-hidden-code"]);
+}
