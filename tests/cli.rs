@@ -249,6 +249,9 @@ fn indirect_install_scripts_are_followed() {
     type Case<'a> = (&'a str, String, Vec<(&'a str, &'a str)>);
     let cases: Vec<Case> = vec![
         ("require", post("node setup.js"), vec![("setup.js", "require('./lib/run')"), ("lib/run.js", &js)]),
+        ("dirname-plus", post("node setup.js"), vec![("setup.js", "fork(__dirname + '/lib/run.js')"), ("lib/run.js", &js)]),
+        ("dirname-no-ext", post("node a/setup.js"), vec![("a/setup.js", "require(__dirname+\"/../lib/run\")"), ("lib/run.js", &js)]),
+        ("dirname-template", post("node setup.js"), vec![("setup.js", "fork(`${__dirname}/lib/run.js`)"), ("lib/run.js", &js)]),
         ("import", post("node s.mjs"), vec![("s.mjs", "import './lib/run.mjs'"), ("lib/run.mjs", &js)]),
         ("npm run", post("npm run go"), vec![]),
         ("yarn", post("yarn go"), vec![]),

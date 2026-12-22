@@ -162,13 +162,17 @@ fn script_names(cmd: &str) -> Vec<&str> {
     v
 }
 
-/// Files a script loads or starts, going by its quoted strings: `require('./lib/x')`, `join(__dirname, 'x.js')`.
+/// Files a script loads or starts, going by its quoted strings: `require('./lib/x')`, `join(__dirname, 'x.js')`, `__dirname + '/x.js'`.
 fn quoted_refs(file: &str, text: &str) -> Vec<String> {
     let here = file.rsplit_once('/').map_or("", |(d, _)| d);
     let mut v = vec![];
+    let mut before = "";
     for t in text.split(['"', '\'', '`', '\n']) {
+        let after_dir = std::mem::replace(&mut before, t).trim_end().trim_end_matches('+').trim_end().ends_with("__dirname");
+        let from_dir = t.strip_prefix("${__dirname}/").or_else(|| t.strip_prefix('/').filter(|_| after_dir));
+        let t = from_dir.unwrap_or(t);
         let ext = EXTS.iter().any(|e| t.ends_with(e));
-        let relative = t.starts_with("./") || t.starts_with("../");
+        let relative = from_dir.is_some() || t.starts_with("./") || t.starts_with("../");
         // `.d.ts` files only hold types and never run
         if t.len() > 200 || [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| t.ends_with(e)) || !(ext || relative) || t.starts_with('/') || t.contains(char::is_whitespace) {
             continue;
