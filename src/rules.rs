@@ -35,8 +35,8 @@ const CALLS: &[&str] = &["spawn", "exec", "execsync", "execfile", "system(", "po
 const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyfile", "cpsync", "rename", "symlink", "tee ", ">>", " > ", "cp ", "mv ", "ln -", "write_text", "echo ", "writejson", "outputjson", "outputfile"];
 const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json", ".github/hooks/", ".grok/hooks/", ".copilot/hooks/"];
 const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
-const CRED: &[&str] = &["id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
-const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
+const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json", ".npmrc", ".netrc", ".kube/config", ".docker/config.json", "login data", "cookies.sqlite", "logins.json", "wallet.dat", "exodus.wallet", ".config/solana/id.json", ".ethereum/keystore", "nkbihfbeogaeaoehlefnkodbefgpgknn"];
+const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "dns')", "dns\")", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
 
 fn bound_ok(line: &str, at: usize, len: usize) -> bool {
     let b = line.as_bytes();
@@ -409,9 +409,17 @@ fn runs_value(low: &str) -> bool {
     })
 }
 
-/// `~/.ssh`, but not `com.trilead.ssh2`.
-fn names_ssh_dir(low: &str) -> bool {
-    low.match_indices(".ssh").any(|(i, w)| !low[..i].ends_with(|c: char| c.is_ascii_alphanumeric()) && !low[i + w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.'))
+/// `~/.ssh` and `.netrc`, but not the Java packages `com.trilead.ssh2` and `utils.netrc`, nor the public `id_rsa.pub`.
+fn names_credentials(low: &str) -> bool {
+    CRED.iter().any(|c| {
+        low.match_indices(c).any(|(i, w)| !(w.starts_with('.') && low[..i].ends_with(|c: char| c.is_ascii_alphanumeric())) && !low[i + w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.'))
+    })
+}
+
+/// The whole environment turned into text, as in `JSON.stringify(process.env)`; `process.env.PATH` is one setting.
+fn packs_environment(low: &str) -> bool {
+    let whole = |w: &str| low.match_indices(w).any(|(i, _)| !low[i + w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '[' | '_' | '?')));
+    low.contains("json.stringify(") && whole("process.env") || low.contains("json.dumps(") && whole("os.environ")
 }
 
 fn hidden_hit(n: usize) -> Hit {
@@ -541,6 +549,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
     let text = &join_strings(text);
     let mut out = vec![];
     let (mut cred_line, mut has_net) = (0usize, false);
+    let mut env_line = 0;
     let mut value_line = 0; // the first line that runs a value as code
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
     let mut flag_lines = vec![];
@@ -577,8 +586,11 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if WRITES.iter().any(|w| low.contains(w)) {
             out.extend(agent_file_hit(names(&low), n));
         }
-        if cred_line == 0 && (CRED.iter().any(|c| low.contains(c)) || names_ssh_dir(&low)) {
+        if cred_line == 0 && names_credentials(&low) {
             cred_line = n;
+        }
+        if env_line == 0 && packs_environment(&low) {
+            env_line = n;
         }
         if value_line == 0 && runs_value(&low) {
             value_line = n;
@@ -598,6 +610,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
     }
     if value_line > 0 && has_net {
         out.push(hit(Sev::High, value_line, "install-runs-download", "install script makes network calls and runs text as code (eval, new Function, vm)".into(), "the code it runs can change after you install; do not install it unless you can read what it fetches"));
+    }
+    if env_line > 0 && has_net {
+        out.push(hit(Sev::High, env_line, "install-env-egress", "install script packs up all environment variables and also makes network calls".into(), "they often hold tokens and keys; do not install; if you already did, rotate them"));
     }
     if cred_line > 0 && has_net {
         out.push(hit(Sev::High, cred_line, "install-credential-egress", "install script references a credential file (ssh/aws/gh/agent login) and also makes network calls".into(), "do not install; if already installed, rotate those credentials"));
