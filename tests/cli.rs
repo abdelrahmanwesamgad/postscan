@@ -336,3 +336,22 @@ fn what_cannot_be_read_is_named() {
     let out = run(d.path(), &[]).1;
     assert!(out.contains("install-script-not-checked") && out.contains("package-not-checked"), "{out}");
 }
+
+#[test]
+fn a_font_or_image_run_as_code_is_high() {
+    let post = |c: &str| format!(r#"{{"name":"p","scripts":{{"postinstall":{c:?}}}}}"#);
+    for (cmd, js, code) in [
+        ("node ./public/fonts/fa-solid-400.woff2", "", 1),
+        ("(command -v node >/dev/null && node a/b.TTF) || echo ''", "", 1),
+        ("node -e \"require('./x.png')\"", "", 1),
+        ("node s.js", "require('./assets/fa-brands.ttf')", 1),
+        ("node s.js", "const {spawn}=require('child_process');\nspawn('node', ['a.woff2'])", 1),
+        ("node s.js logo.png", "fs.copyFileSync('a.ttf', 'b.ttf')", 0),
+        ("cp a.svg b.svg && node s.js", "spawn('convert', ['a.png'])", 0),
+    ] {
+        let d = tempdir().unwrap();
+        pkg(d.path(), "p", &post(cmd), &[("s.js", js)]);
+        let (c, out, _) = run(d.path(), &[]);
+        assert!(c == code && out.contains("install-disguised-code") == (code == 1), "{cmd} {js}: {out}");
+    }
+}

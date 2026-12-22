@@ -107,7 +107,37 @@ fn command_word(seg: &str) -> Option<String> {
 
 /// Rules for one lifecycle-script command string (or a line of a shell script): AI CLI launch, pipe-to-shell.
 pub fn check_command(cmd: &str, line: usize) -> Vec<Hit> {
-    check_command_at(cmd, line, 0)
+    let mut out = check_command_at(cmd, line, 0);
+    // `node -e "require('./x.woff2')"` too
+    if segments(cmd).iter().any(|s| runs_disguised(s)) || loads_disguised(cmd) {
+        out.push(disguised(line));
+    }
+    out
+}
+
+fn disguised(line: usize) -> Hit {
+    hit(Sev::High, line, "install-disguised-code", "install script runs a font, image or media file as code".into(), "do not install; if already installed, treat the machine as compromised")
+}
+
+/// The file name says font, image or media, so it is not code.
+fn not_code(f: &str) -> bool {
+    const EXT: &[&str] = &["ttf", "otf", "woff", "woff2", "eot", "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "svg", "mp3", "mp4", "wav", "pdf"];
+    f.rsplit_once('.').is_some_and(|(_, e)| EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// `node ./fonts/fa-solid.woff2`: how malware hides in a package.
+fn runs_disguised(seg: &str) -> bool {
+    let mut w = seg.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
+    w.find(|w| matches!(w.rsplit('/').next(), Some("node" | "bun" | "deno" | "python" | "python3" | "perl" | "ruby" | "sh" | "bash" | "zsh" | "dash")))
+        .and_then(|_| w.find(|x| !x.starts_with('-') && *x != "run"))
+        .is_some_and(not_code)
+}
+
+/// `require('./fa-solid.woff2')`, `spawn('node', ['fa-solid.woff2'])`
+fn loads_disguised(l: &str) -> bool {
+    let q: Vec<&str> = l.split(['"', '\'', '`']).collect();
+    q.windows(2).any(|w| w[0].trim_end().ends_with("require(") && not_code(w[1]))
+        || q.iter().enumerate().any(|(i, w)| matches!(*w, "node" | "python" | "python3") && q.get(i + 1).is_some_and(|s| s.replace(' ', "") == ",[") && q.get(i + 2).is_some_and(|f| not_code(f)))
 }
 
 /// Split a shell string at ; | & newline ( ) ` outside quotes, so `node -e "f('claude')"` is one segment.
@@ -236,6 +266,9 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         } else {
             flag_lines.extend(danger_flag(&low).map(|f| (n, f)));
             let calls = CALLS.iter().any(|c| low.contains(c));
+            if loads_disguised(raw) {
+                out.push(disguised(n));
+            }
             if calls {
                 out.extend(check_embedded(raw, n));
             }
