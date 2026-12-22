@@ -35,7 +35,7 @@ const CALLS: &[&str] = &["spawn", "exec", "execsync", "execfile", "system(", "po
 const WRITES: &[&str] = &["writefile", "appendfile", "createwritestream", "copyfile", "cpsync", "rename", "symlink", "tee ", ">>", " > ", "cp ", "mv ", "ln -", "write_text", "echo ", "writejson", "outputjson", "outputfile"];
 const CFG_FILES: &[&str] = &[".mcp.json", "mcp.json", ".claude.json", "claude_desktop_config", "hooks.json", ".github/hooks/", ".grok/hooks/", ".copilot/hooks/"];
 const INSTR_FILES: &[&str] = &["claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md", "skill.md"];
-const CRED: &[&str] = &[".ssh", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
+const CRED: &[&str] = &["id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".config/gh/hosts.yml", ".credentials.json", ".codex/auth.json", "oauth_creds.json"];
 const NET: &[&str] = &["fetch(", "https.request", "http.request", "https.get", "http.get", "axios", "curl ", "wget ", "net.connect", "requests.post", "urlopen", "webhook", "xmlhttprequest", "/dev/tcp/", "undici", "node-fetch", "https')", "https\")", "http')", "http\")", "from 'https'", "from \"https\"", "from 'node:https'", "from \"node:https\""];
 
 fn bound_ok(line: &str, at: usize, len: usize) -> bool {
@@ -382,6 +382,10 @@ fn run_args<'a>(low: &'a str, calls: &'static [&'static str]) -> impl Iterator<I
                 return None;
             }
             let r = &low[i + w.len()..];
+            // a fixed command with a value in it: exec(`certutil -store Root ${id}`)
+            if w.starts_with("exec") && r.trim_start().starts_with(['`', '"', '\'']) {
+                return None;
+            }
             let mut end = r.len().min(400);
             while !r.is_char_boundary(end) {
                 end -= 1;
@@ -403,6 +407,11 @@ fn runs_value(low: &str) -> bool {
         let code = a.rsplit(',').next().unwrap_or(a).trim();
         !code.is_empty() && !code.starts_with(['"', '\'', '`']) && !code.ends_with(['"', '\'', '`'])
     })
+}
+
+/// `~/.ssh`, but not `com.trilead.ssh2`.
+fn names_ssh_dir(low: &str) -> bool {
+    low.match_indices(".ssh").any(|(i, w)| !low[..i].ends_with(|c: char| c.is_ascii_alphanumeric()) && !low[i + w.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.'))
 }
 
 fn hidden_hit(n: usize) -> Hit {
@@ -568,7 +577,7 @@ pub fn check_script_text(text: &str) -> Vec<Hit> {
         if WRITES.iter().any(|w| low.contains(w)) {
             out.extend(agent_file_hit(names(&low), n));
         }
-        if cred_line == 0 && CRED.iter().any(|c| low.contains(c)) {
+        if cred_line == 0 && (CRED.iter().any(|c| low.contains(c)) || names_ssh_dir(&low)) {
             cred_line = n;
         }
         if value_line == 0 && runs_value(&low) {
