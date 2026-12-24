@@ -616,6 +616,47 @@ fn without_blobs(s: &str) -> String {
 }
 
 /// `'.cla' + 'ude'` is `'.claude'`.
+/// Decode JavaScript `\xNN`, `\uNNNN` and `\u{N..}` escapes that stand for a printable ASCII
+/// character, as obfuscators write them (`'\x63\x75\x72\x6c'` is `curl`). Anything else is
+/// kept as written, so no escape can add or remove a line and line numbers stay as in the file.
+fn decode_js_escapes(text: &str) -> String {
+    if !text.contains("\\x") && !text.contains("\\u") {
+        return text.to_string();
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|h| u32::from_str_radix(h, 16).ok());
+            let (code, len) = match b[i + 1] {
+                b'x' if i + 4 <= b.len() => (hex(&b[i + 2..i + 4]), 4),
+                b'u' if b.get(i + 2) == Some(&b'{') => match b[i + 3..].iter().take(7).position(|&c| c == b'}') {
+                    Some(end) if end > 0 => (hex(&b[i + 3..i + 3 + end]), end + 4),
+                    _ => (None, 0),
+                },
+                b'u' if i + 6 <= b.len() => (hex(&b[i + 2..i + 6]), 6),
+                _ => (None, 0),
+            };
+            if let Some(c) = code.filter(|c| (0x20..0x7f).contains(c)) {
+                out.push(c as u8 as char);
+                i += len;
+                continue;
+            }
+            // `\\` is one escaped backslash: keep both, so the next character is not read as an escape
+            if b[i + 1] == b'\\' {
+                out.push_str("\\\\");
+                i += 2;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn join_strings(text: &str) -> String {
     ["' + '", "'+'", "\" + \"", "\"+\"", "` + `", "`+`"].iter().fold(text.to_string(), |t, p| if t.contains(p) { t.replace(p, "") } else { t })
 }
@@ -727,6 +768,21 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
 
 /// Line-based rules for the text of an install script (inline or a referenced file): agent spawn, agent config writes, credential read + network.
 pub fn check_script_text(text: &str) -> Vec<Hit> {
+    // Escapes are a sign of hiding in themselves (`eval('\x72…')`), and what they spell may be a
+    // command (`exec('\x63url … | sh')`): the text is checked as written and as decoded.
+    let mut out = script_text_hits(text);
+    let decoded = decode_js_escapes(text);
+    if decoded != text {
+        for h in script_text_hits(&decoded) {
+            if !out.iter().any(|x| x.rule == h.rule && x.line == h.line) {
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+fn script_text_hits(text: &str) -> Vec<Hit> {
     let text = &join_strings(text);
     let mut out = vec![];
     let (mut cred_line, mut has_net) = (0usize, false);
