@@ -21,6 +21,7 @@ A scan can now fail where v0.1.23 passed. The full table is in the README and in
 | A `package.json`, install script, instruction file or `.npmrc` that is too large, unreadable or cannot be parsed | 0, or 1 with a HIGH finding | 2 |
 
 An incomplete scan exits 2 even when it has HIGH findings. All findings are still printed.
+A too-large file inside a dependency counts as incomplete too. On 13 freshly installed trees (below 1,000 packages each, npm, npm workspaces and pnpm) none had such a file, and every exit code matched v0.1.23.
 The GitHub Action writes the number of packages scanned to its job summary.
 
 ## Fixed: false clean results
