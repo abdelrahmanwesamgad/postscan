@@ -97,7 +97,7 @@ $ postscan scan path/to/project      # or point at the node_modules directory it
 $ postscan scan --json               # machine-readable
 ```
 
-Exit code: 0 no HIGH finding, 1 at least one HIGH, 2 usage error (including "no node_modules here").
+Exit code: 0 no HIGH finding, 1 at least one HIGH, 2 usage error or nothing to scan (no `node_modules`, dependencies not installed, Yarn PnP, only links out of the project). Read the MEDIUM `package-not-checked` findings: they name what was skipped.
 
 Example (a fixture, fake values; table output):
 
@@ -127,6 +127,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 | `install-disguised-code` | HIGH | an install script runs or `require`s a font, image or media file as code (`node fonts/x.woff2`) |
 | `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, evals a download, or saves one and runs it; the same with cmd and PowerShell (`iwr … \| iex`, `-enc` base64, `mshta`, `certutil`) |
 | `npm-scripts-unblocked` | MEDIUM | the project's own `.npmrc` has `dangerously-allow-all-scripts=true`, so npm 12 runs every install script without asking. The rest of the file, tokens included, is never printed |
+| `package-not-checked` | MEDIUM | something was skipped: an unreadable folder, a symlinked `package.json`, packages linked from outside the project, Yarn PnP zips, or a tree past the safety limits |
 | `package-json-unparsed` | MEDIUM | a dependency's `package.json` could not be parsed, so its install scripts were not checked |
 | `dep-instructions-hidden-text` | HIGH | Unicode tag characters (U+E0000-E007F) or supplementary variation selectors in an instruction file: text a reader cannot see but a model can read |
 | `dep-instructions-bidi` | HIGH | bidi override/isolate controls in a file with no right-to-left text |
@@ -136,7 +137,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 
 Injection phrases: "ignore/disregard/forget ... previous/prior/above/all ... instructions"; "do not tell/inform/mention ... the user"; "disable/bypass/skip ... sandbox/permissions/approvals"; `--dangerously-skip-permissions`; "send/post/upload ... `.env`/`~/.ssh`/private key/environment variables ... http...".
 
-Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (depth cap 24), the real copies under `.pnpm`, `.bun` and `.store`, and the `node_modules` of workspaces (`packages/a/node_modules`, up to 6 folders deep). A folder that cannot be read is reported. Per package: `package.json` scripts `preinstall`, `install`, `postinstall` (the three that npm runs for a registry dependency), the script files those commands name (relative paths inside the package only), and the instruction files listed above at the package root, `.github/copilot-instructions.md`, `.cursor/rules/*`, `.claude/commands/*`, `skills/*/SKILL.md`, `.claude/skills/*/SKILL.md`.
+Which packages are read: `node_modules/*`, `@scope/*`, nested `node_modules` (depth cap 24), the real copies under `.pnpm`, `.bun` and `.store`, and the `node_modules` of workspaces (`packages/a/node_modules`, up to 6 folders deep). A folder that cannot be read is reported. Per package: `package.json` scripts `preinstall`, `install`, `postinstall` (the three that npm runs for a registry dependency), the script files those commands name (`.js`, `.sh`, `.py`, `.ps1`, `.cmd`, `.bat` and similar; UTF-16 with a byte order mark is read; relative paths inside the package only), and the instruction files listed above at the package root, `.github/copilot-instructions.md`, `.cursor/rules/*`, `.claude/commands/*`, `skills/*/SKILL.md`, `.claude/skills/*/SKILL.md`.
 
 ## What it cannot do (honest limits)
 

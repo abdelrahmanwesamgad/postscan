@@ -25,6 +25,9 @@ pub struct Report {
     pub packages: usize,
     pub with_install_scripts: usize,
     pub skipped_large: usize,
+    /// Package links that lead out of the project, so they were not scanned.
+    outside: Vec<PathBuf>,
+    truncated: bool,
 }
 
 fn dirs_sorted(d: &Path) -> Vec<PathBuf> {
@@ -44,7 +47,30 @@ fn read_capped(p: &Path, cap: u64, rep: &mut Report) -> Option<String> {
         rep.skipped_large += 1;
         return None;
     }
-    fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    fs::read(p).ok().map(|b| decode(&b))
+}
+/// UTF-8, or UTF-16 with a byte order mark (PowerShell runs those).
+fn decode(b: &[u8]) -> String {
+    let utf16 = |f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b[2..].as_chunks::<2>().0.iter().map(|&c| f(c)).collect::<Vec<_>>());
+    match b {
+        [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn not_checked_folder(root: &Path, dir: &Path, msg: &str, rep: &mut Report) {
+    let ctx = Ctx { root, pkg: clean(&dir.file_name().unwrap_or_default().to_string_lossy()) };
+    let h = Hit { sev: Sev::Medium, line: 1, rule: "package-not-checked", msg: msg.into(), fix: "check the folder's permissions, or look at it by hand" };
+    ctx.push(rep, dir, vec![h], 0, "");
+}
+/// Reports a folder that exists but cannot be listed; without this its packages would silently count as clean.
+fn unreadable(root: &Path, dir: &Path, rep: &mut Report) -> bool {
+    let denied = fs::read_dir(dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+    if denied {
+        not_checked_folder(root, dir, "this folder cannot be read, so the packages in it were not checked", rep);
+    }
+    denied
 }
 
 struct Ctx<'a> {
@@ -94,7 +120,8 @@ fn node_targets(dir: &Path, t: &str) -> Vec<String> {
     v.into_iter().map(|x| x.trim_start_matches('/').to_string()).collect()
 }
 
-const EXTS: [&str; 11] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".sh", ".bash", ".py"];
+const EXTS: [&str; 14] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".sh", ".bash", ".py", ".ps1", ".cmd", ".bat"];
+const SHELL_EXTS: [&str; 5] = [".sh", ".bash", ".ps1", ".cmd", ".bat"];
 
 /// `binding.gyp` and the files it includes.
 fn is_gyp(f: &str) -> bool {
@@ -106,7 +133,7 @@ fn has_ext(f: &str) -> bool {
 /// By extension; without one, by the `#!` line, else anything that does not look like JavaScript.
 fn is_shell(f: &str, text: &str) -> bool {
     match text.lines().next().filter(|l| l.starts_with("#!")) {
-        _ if has_ext(f) => f.ends_with(".sh") || f.ends_with(".bash"),
+        _ if has_ext(f) => SHELL_EXTS.iter().any(|e| f.ends_with(e)),
         Some(l) => l.trim_end().ends_with("sh") || l.contains("sh "),
         None => !text.contains("require("),
     }
@@ -126,7 +153,8 @@ fn script_refs(dir: &Path, base: &str, cmd: &str) -> Vec<String> {
     let mut bases = vec![base.to_string()];
     let (mut after_node, mut after_cd, mut after_sh) = (false, false, false);
     for t in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
-        let t = t.trim_matches(|c| c == '"' || c == '\'');
+        let t = t.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/"); // Windows paths
+        let t = t.as_str();
         if t.is_empty() || ((after_node || after_sh) && t.starts_with('-')) {
             continue; // `node --flag setup`
         }
@@ -193,8 +221,9 @@ fn quoted_refs(file: &str, text: &str) -> Vec<String> {
     v
 }
 
-fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
+fn package(dir: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report) {
     if rep.packages >= MAX_PACKAGES || depth > MAX_DEPTH {
+        rep.truncated = true;
         return;
     }
     let pj = dir.join("package.json");
@@ -224,7 +253,7 @@ fn package(dir: &Path, root: &Path, depth: usize, rep: &mut Report) {
     }
     let nm = dir.join("node_modules");
     if real_dir(&nm) {
-        node_modules(&nm, root, depth + 1, rep);
+        node_modules(&nm, root, base, depth + 1, rep);
     }
 }
 
@@ -354,32 +383,55 @@ fn instructions(ctx: &Ctx, dir: &Path, rep: &mut Report) {
     }
 }
 
-fn node_modules(nm: &Path, root: &Path, depth: usize, rep: &mut Report) {
+/// Symlinks are never followed (pnpm's real copies live under .pnpm), but one that leads out of the project
+/// (pnpm's global store, `npm link`) is code that runs and is not scanned here.
+fn note_link(p: &Path, base: &Path, rep: &mut Report) {
+    if is_symlink(p) && fs::canonicalize(p).is_ok_and(|t| t.is_dir() && !t.starts_with(base)) {
+        rep.outside.push(p.to_path_buf());
+    }
+}
+
+fn node_modules(nm: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report) {
     if depth > MAX_DEPTH {
+        rep.truncated = true;
+        return;
+    }
+    if unreadable(root, nm, rep) {
         return;
     }
     for p in dirs_sorted(nm) {
         if !real_dir(&p) {
-            continue; // symlinks are never followed (pnpm's real copies live under .pnpm)
+            if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                note_link(&p, base, rep);
+            }
+            continue;
         }
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if matches!(name.as_str(), ".pnpm" | ".bun" | ".store") {
+            if unreadable(root, &p, rep) {
+                continue;
+            }
             for e in dirs_sorted(&p) {
                 let inner = e.join("node_modules");
                 if real_dir(&inner) {
-                    node_modules(&inner, root, depth + 1, rep);
+                    node_modules(&inner, root, base, depth + 1, rep);
                 }
             }
         } else if name.starts_with('.') {
             continue;
         } else if name.starts_with('@') {
+            if unreadable(root, &p, rep) {
+                continue;
+            }
             for q in dirs_sorted(&p) {
                 if real_dir(&q) {
-                    package(&q, root, depth, rep);
+                    package(&q, root, base, depth, rep);
+                } else {
+                    note_link(&q, base, rep);
                 }
             }
         } else {
-            package(&p, root, depth, rep);
+            package(&p, root, base, depth, rep);
         }
     }
 }
@@ -395,24 +447,95 @@ fn find_node_modules(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub fn scan(root: &Path) -> Result<Report, String> {
-    let mut nms = vec![];
-    if root.file_name().is_some_and(|n| n == "node_modules") {
-        nms.extend(Some(root.to_path_buf()).filter(|p| real_dir(p)));
+/// Why there is nothing to scan, and what to do about it.
+fn nothing_to_scan(root: &Path, shown: &str) -> String {
+    if root.join("package.json").is_file() {
+        format!("no node_modules directory at {shown}. Run `npm install --ignore-scripts` there first, then scan again")
     } else {
+        format!("no node_modules directory at {shown}. Give the project folder (the one with package.json)")
+    }
+}
+
+/// True if the project's package.json asks for packages.
+fn wants_packages(root: &Path) -> bool {
+    let pj = root.join("package.json");
+    let text = real_file_len(&pj).filter(|l| *l <= MAX_JSON).and_then(|_| fs::read(&pj).ok()).map(|b| decode(&b));
+    let j = text.and_then(|t| json::parse(t.trim_start_matches('\u{FEFF}')).ok());
+    j.is_some_and(|j| ["dependencies", "devDependencies"].iter().any(|k| j.get(k).is_some_and(|d| !d.obj().is_empty())))
+}
+
+pub fn scan(root: &Path) -> Result<Report, String> {
+    let shown = clean(&root.to_string_lossy());
+    let Ok(real) = fs::canonicalize(root) else {
+        return Err(if shown.contains("://") {
+            format!("{shown} is not a folder; postscan does not download. Install it with `npm install --ignore-scripts`, then scan")
+        } else {
+            format!("cannot open {shown}: it does not exist or cannot be read")
+        });
+    };
+    if !real.is_dir() {
+        return Err(format!("{shown} is a file. Give the project folder that holds node_modules (unpack archives and install first)"));
+    }
+    let named_nm = root.file_name().is_some_and(|n| n == "node_modules");
+    let is_nm = real.file_name().is_some_and(|n| n == "node_modules");
+    if (named_nm && is_symlink(root)) || (!is_nm && is_symlink(&root.join("node_modules"))) {
+        return Err(format!("node_modules at {shown} is a symlink, which postscan does not follow. Run it on the real folder"));
+    }
+    let inside_nm = !is_nm && real.components().any(|c| c.as_os_str() == "node_modules");
+    let pnp = [".pnp.cjs", ".pnp.js"].iter().map(|n| root.join(n)).find(|p| p.is_file());
+    let mut nms = vec![];
+    if !is_nm {
         find_node_modules(root, 0, &mut nms);
     }
-    if nms.is_empty() {
-        return Err(format!("no node_modules directory at {}", clean(&root.to_string_lossy())));
-    }
+    // links may point anywhere inside the project: the folder that holds node_modules
+    let base = if is_nm { real.parent().unwrap_or(&real) } else { &real };
     let mut rep = Report::default();
-    for nm in &nms {
-        node_modules(nm, root, 0, &mut rep);
+    if is_nm {
+        node_modules(root, root, base, 0, &mut rep);
+    } else if inside_nm && root.join("package.json").is_file() {
+        package(root, root, base, 0, &mut rep); // one installed package: its own scripts count too
+    } else if inside_nm && real.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@')) {
+        node_modules(root, root, base, 0, &mut rep);
+    } else {
+        if pnp.is_some() && nms.is_empty() {
+            return Err("Yarn Plug'n'Play: packages are zip files postscan cannot read. Set `nodeLinker: node-modules`, reinstall with `--mode=skip-build`".into());
+        }
+        // a fixture's node_modules further down must not pass for the project's own
+        let not_installed = pnp.is_none() && !inside_nm && fs::symlink_metadata(root.join("node_modules")).is_err() && wants_packages(root);
+        if nms.is_empty() || not_installed {
+            return Err(nothing_to_scan(root, &shown));
+        }
+        for nm in &nms {
+            node_modules(nm, root, base, 0, &mut rep);
+        }
+    }
+    let project = Ctx { root, pkg: "(this project)".into() };
+    let note = |sev, rule, msg: String, fix| vec![Hit { sev, line: 1, rule, msg, fix }];
+    if let Some(p) = &pnp {
+        let msg = "Yarn Plug'n'Play: packages kept as zip files were not checked".to_string();
+        project.push(&mut rep, p, note(Sev::Medium, "package-not-checked", msg, "set `nodeLinker: node-modules`, reinstall with --mode=skip-build and scan again"), 0, "");
+    }
+    if let Some(first) = rep.outside.first().cloned() {
+        let msg = format!("{} package(s) are links to folders outside this project (pnpm global store, npm link) and were not checked", rep.outside.len());
+        project.push(&mut rep, &first, note(Sev::Medium, "package-not-checked", msg, "scan the workspace root, or install real copies (pnpm: enableGlobalVirtualStore=false)"), 0, "");
+    }
+    if rep.truncated {
+        let msg = "over 200000 packages or 24 levels of node_modules; the rest were not checked".to_string();
+        project.push(&mut rep, root, note(Sev::Medium, "package-not-checked", msg, "scan the deeper folders on their own"), 0, "");
+    }
+    if rep.packages == 0 {
+        if let Some(f) = rep.findings.iter().find(|f| f.rule == "package-not-checked") {
+            return Err(format!("nothing could be scanned at {}: {}", f.file, f.msg));
+        }
     }
     // npm reads only the `.npmrc` at the project root, not those of workspaces
-    let npmrc = if root.file_name().is_some_and(|n| n == "node_modules") { root.with_file_name(".npmrc") } else { root.join(".npmrc") };
+    let npmrc = match () {
+        _ if named_nm => root.with_file_name(".npmrc"),
+        _ if is_nm => real.with_file_name(".npmrc"),
+        _ => root.join(".npmrc"),
+    };
     if let Some(text) = read_capped(&npmrc, MAX_TEXT, &mut rep) {
-        Ctx { root, pkg: "(this project)".into() }.push(&mut rep, &npmrc, rules::check_npmrc(&text), 0, "");
+        project.push(&mut rep, &npmrc, rules::check_npmrc(&text), 0, "");
     }
     rep.findings.sort_by(|a, b| b.sev.cmp(&a.sev).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)));
     Ok(rep)

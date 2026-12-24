@@ -6,6 +6,8 @@ use std::process::exit;
 macro_rules! println { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }} }
 macro_rules! eprintln { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($t)*))); }} }
 
+const USAGE: &str = "usage: postscan scan [PROJECT_DIR|node_modules] [--json]\nread-only; exit 1 if any HIGH finding, 2 on usage error";
+
 fn esc(s: &str) -> String {
     let mut o = String::new();
     for c in s.chars() {
@@ -43,31 +45,42 @@ fn print_table(fs: &[Finding], pk: usize, inst: usize, large: usize) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: a path that is not valid UTF-8 must not panic
+    let os: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = os.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") || args.first().is_some_and(|a| a == "help") {
+        println!("{USAGE}");
+        return;
+    }
     let json = args.iter().any(|a| a == "--json");
     let rest: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
     // a second folder or a mistyped option must not be dropped: the result would look clean for something never scanned
     if let Some(x) = rest.iter().skip(1).find(|a| a.starts_with('-')).or(rest.get(2)) {
-        eprintln!("postscan: unexpected argument {} (one path per run)", clean(x));
+        let what = if x.starts_with('-') { "unknown option" } else { "unexpected argument" };
+        eprintln!("postscan: {what} {} (usage: postscan scan [FOLDER] [--json], one folder per run)", clean(x));
         exit(2);
     }
     match rest.first().map(|s| s.as_str()) {
         Some("scan") => {
-            let path = PathBuf::from(rest.get(1).map(|s| s.as_str()).unwrap_or("."));
+            // the original bytes of the path argument
+            let path = os.iter().filter(|a| *a != "--json").nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
             match scan(&path) {
                 Ok(r) => {
                     if json { print_json(&r.findings, r.packages, r.with_install_scripts, r.skipped_large) } else { print_table(&r.findings, r.packages, r.with_install_scripts, r.skipped_large) }
                     exit(if r.findings.iter().any(|f| f.sev == Sev::High) { 1 } else { 0 });
                 }
                 Err(e) => {
-                    eprintln!("postscan: {}", clean(&e));
+                    eprintln!("postscan: {e}"); // scan() has already made paths safe to print
                     exit(2);
                 }
             }
         }
-        Some("--version") => println!("postscan {}", env!("CARGO_PKG_VERSION")),
-        _ => {
-            eprintln!("usage: postscan scan [PROJECT_DIR|node_modules] [--json]\nread-only; exit 1 if any HIGH finding, 2 on usage error");
+        Some("--version" | "-V" | "version") => println!("postscan {}", env!("CARGO_PKG_VERSION")),
+        other => {
+            if let Some(x) = other {
+                eprintln!("postscan: unknown command {0}. Did you mean `postscan scan {0}`?", clean(x));
+            }
+            eprintln!("{USAGE}");
             exit(2);
         }
     }
