@@ -99,10 +99,11 @@ fn links_out_of_the_project_and_unreadable_folders_are_reported() {
     write(&d.path().join("store/evil/package.json"), EVIL);
     fs::create_dir_all(p.join("node_modules")).unwrap();
     symlink("../../store/evil", p.join("node_modules/evil")).unwrap();
-    let (code, _, err) = run(&p, &["scan"]);
-    assert!(code == 2 && err.contains("links to folders outside"), "{err}");
+    let (code, out, _) = run(&p, &["scan"]);
+    assert!(code == 2 && out.contains("links to folders outside"), "{out}");
     write(&p.join("node_modules/ok/package.json"), r#"{"name":"ok"}"#);
-    assert!(run(&p, &["scan"]).1.contains("[package-not-checked]"));
+    let (code, out, _) = run(&p, &["scan"]);
+    assert!(code == 2 && out.contains("[package-not-checked]"), "{out}");
 
     fs::create_dir(d.path().join("q")).unwrap();
     symlink("../p/node_modules", d.path().join("q/node_modules")).unwrap();
@@ -127,4 +128,38 @@ fn a_path_that_is_not_utf8_does_not_panic() {
     write(&d.path().join(name).join("node_modules/evil/package.json"), EVIL);
     let o = Command::new(env!("CARGO_BIN_EXE_postscan")).arg("scan").arg(name).current_dir(d.path()).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn every_exit_code_row() {
+    let d = tempdir().unwrap();
+    let p = d.path();
+    let ok = p.join("node_modules/ok/package.json");
+    // nothing scanned
+    fs::create_dir(p.join("node_modules")).unwrap();
+    assert_eq!(run(p, &["scan"]).0, 2);
+    // 0 clean
+    write(&ok, r#"{"name":"ok"}"#);
+    assert_eq!(run(p, &["scan"]).0, 0);
+    // 1 HIGH
+    write(&p.join("node_modules/evil/package.json"), EVIL);
+    assert_eq!(run(p, &["scan"]).0, 1);
+    // 2 incomplete wins over HIGH, and the findings are still printed
+    write(&p.join("node_modules/ok/AGENTS.md"), "x".repeat(300_000));
+    let (code, out, err) = run(p, &["scan", "--json"]);
+    assert!(code == 2 && out.contains("file-not-checked") && out.contains("install-pipe-to-shell") && err.contains("INCOMPLETE"), "{out}{err}");
+    // 2 usage error
+    assert_eq!(run(p, &["scan", "--nope"]).0, 2);
+}
+
+#[test]
+fn help_has_the_readme_exit_table() {
+    let help = run(Path::new("."), &["--help"]).1;
+    let readme = include_str!("../README.md");
+    let table = readme.split("### Exit codes").nth(1).unwrap().split("All findings").next().unwrap();
+    let rows: Vec<_> = table.lines().filter_map(|l| l.strip_prefix("| ")?.strip_suffix(" |")?.split_once(" | ")).skip(1).collect();
+    assert_eq!(rows.len(), 5);
+    for (code, when) in rows {
+        assert!(help.contains(&format!("{code}          {when}")), "{when}");
+    }
 }

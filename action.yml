@@ -38,6 +38,9 @@ runs:
         token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
         echo "::stop-commands::$token"
         rc=0
-        "$bin" scan "$SCAN_PATH" || rc=$?
+        "$bin" scan "$SCAN_PATH" >"$d/out" 2>&1 || rc=$?
+        cat "$d/out"
         echo "::$token::"
+        n=$(grep -oE '^([0-9]+ packages scanned|postscan: INCOMPLETE scan \([0-9]+ packages scanned)' "$d/out" | grep -oE '[0-9]+ packages scanned' | tail -1) || true
+        echo "postscan: ${n:-0 packages scanned} (exit code $rc)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
         exit $rc

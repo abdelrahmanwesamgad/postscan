@@ -83,7 +83,7 @@ jobs:
       - uses: abdelrahmanwesamgad/postscan@7a1f0604a3248112f39ec3fb39fb5aa9e98baa20 # v0.1.23
 ```
 
-The job fails on any HIGH finding. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
+The job fails on any HIGH finding and on an incomplete scan (see [Exit codes](#exit-codes)), and writes the number of packages scanned to its summary. `--ignore-scripts` matters: scan before any install script gets to run. It downloads the release binary and checks it against the checksum published with it, or builds from source where there is none. Linux and macOS runners.
 
 ## Why
 
@@ -97,7 +97,17 @@ $ postscan scan path/to/project      # or point at the node_modules directory it
 $ postscan scan --json               # machine-readable
 ```
 
-Exit code: 0 no HIGH finding, 1 at least one HIGH, 2 usage error or nothing to scan (no `node_modules`, dependencies not installed, Yarn PnP, only links out of the project). Read the MEDIUM `package-not-checked` findings: they name what was skipped.
+### Exit codes
+
+| Exit code | When |
+|---|---|
+| 0 | clean: every package found was checked, no HIGH finding |
+| 1 | HIGH: at least one HIGH finding, and everything was checked |
+| 2 | incomplete: something was not checked (not-checked or unparsed finding), with or without HIGH findings |
+| 2 | nothing scanned: no packages, no node_modules, dependencies not installed, or Yarn PnP without node_modules |
+| 2 | usage error: unknown command or option, or a path that is missing or is a file |
+
+All findings are still printed when the scan is incomplete. `--help` and `--version` exit 0.
 
 Example (a fixture, fake values; table output):
 
@@ -128,6 +138,7 @@ JSON shape: `{"packages_scanned", "packages_with_install_scripts", "files_skippe
 | `install-pipe-to-shell` | HIGH | an install command pipes `curl`/`wget` into `sh`/`bash`/`zsh`, evals a download, or saves one and runs it; the same with cmd and PowerShell (`iwr … \| iex`, `-enc` base64, `mshta`, `certutil`) |
 | `npm-scripts-unblocked` | MEDIUM | the project's own `.npmrc` has `dangerously-allow-all-scripts=true`, so npm 12 runs every install script without asking. The rest of the file, tokens included, is never printed |
 | `package-not-checked` | MEDIUM | something was skipped: an unreadable folder, a symlinked `package.json`, packages linked from outside the project, Yarn PnP zips, or a tree past the safety limits |
+| `file-not-checked` | MEDIUM | an instruction file or `.npmrc` is too large or cannot be read |
 | `package-json-unparsed` | MEDIUM | a dependency's `package.json` could not be parsed, so its install scripts were not checked |
 | `dep-instructions-hidden-text` | HIGH | Unicode tag characters (U+E0000-E007F) or supplementary variation selectors in an instruction file: text a reader cannot see but a model can read |
 | `dep-instructions-bidi` | HIGH | bidi override/isolate controls in a file with no right-to-left text |

@@ -73,6 +73,16 @@ fn unreadable(root: &Path, dir: &Path, rep: &mut Report) -> bool {
     denied
 }
 
+/// `read_capped`, saying so when a file that is there was not read.
+fn read_checked(ctx: &Ctx, p: &Path, cap: u64, rep: &mut Report) -> Option<String> {
+    let text = read_capped(p, cap, rep);
+    if text.is_none() && real_file_len(p).is_some() {
+        let h = Hit { sev: Sev::Medium, line: 1, rule: "file-not-checked", msg: "this file is too large or cannot be read, so it was not checked".into(), fix: "read it by hand" };
+        ctx.push(rep, p, vec![h], 0, "");
+    }
+    text
+}
+
 struct Ctx<'a> {
     root: &'a Path,
     pkg: String,
@@ -378,7 +388,7 @@ fn instructions(ctx: &Ctx, dir: &Path, rep: &mut Report) {
         }
     }
     for f in files {
-        let Some(text) = read_capped(&f, MAX_TEXT, rep) else { continue };
+        let Some(text) = read_checked(ctx, &f, MAX_TEXT, rep) else { continue };
         ctx.push(rep, &f, rules::check_instructions(&text), 0, "");
     }
 }
@@ -437,12 +447,15 @@ fn node_modules(nm: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Rep
 }
 
 /// The project's own `node_modules` and those of its workspaces (`packages/a/node_modules`).
-fn find_node_modules(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn find_node_modules(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, denied: &mut Vec<PathBuf>) {
+    if fs::read_dir(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        denied.push(dir.to_path_buf());
+    }
     for p in dirs_sorted(dir).into_iter().filter(|p| real_dir(p)) {
         if p.ends_with("node_modules") {
             out.push(p);
         } else if depth < 6 && !p.ends_with(".git") {
-            find_node_modules(&p, depth + 1, out);
+            find_node_modules(&p, depth + 1, out, denied);
         }
     }
 }
@@ -483,9 +496,9 @@ pub fn scan(root: &Path) -> Result<Report, String> {
     }
     let inside_nm = !is_nm && real.components().any(|c| c.as_os_str() == "node_modules");
     let pnp = [".pnp.cjs", ".pnp.js"].iter().map(|n| root.join(n)).find(|p| p.is_file());
-    let mut nms = vec![];
+    let (mut nms, mut denied) = (vec![], vec![]);
     if !is_nm {
-        find_node_modules(root, 0, &mut nms);
+        find_node_modules(root, 0, &mut nms, &mut denied);
     }
     // links may point anywhere inside the project: the folder that holds node_modules
     let base = if is_nm { real.parent().unwrap_or(&real) } else { &real };
@@ -509,6 +522,9 @@ pub fn scan(root: &Path) -> Result<Report, String> {
             node_modules(nm, root, base, 0, &mut rep);
         }
     }
+    for d in &denied {
+        not_checked_folder(root, d, "this folder cannot be read, so any node_modules in it was not checked", &mut rep);
+    }
     let project = Ctx { root, pkg: "(this project)".into() };
     let note = |sev, rule, msg: String, fix| vec![Hit { sev, line: 1, rule, msg, fix }];
     if let Some(p) = &pnp {
@@ -523,22 +539,24 @@ pub fn scan(root: &Path) -> Result<Report, String> {
         let msg = "over 200000 packages or 24 levels of node_modules; the rest were not checked".to_string();
         project.push(&mut rep, root, note(Sev::Medium, "package-not-checked", msg, "scan the deeper folders on their own"), 0, "");
     }
-    if rep.packages == 0 {
-        if let Some(f) = rep.findings.iter().find(|f| f.rule == "package-not-checked") {
-            return Err(format!("nothing could be scanned at {}: {}", f.file, f.msg));
-        }
-    }
     // npm reads only the `.npmrc` at the project root, not those of workspaces
     let npmrc = match () {
         _ if named_nm => root.with_file_name(".npmrc"),
         _ if is_nm => real.with_file_name(".npmrc"),
         _ => root.join(".npmrc"),
     };
-    if let Some(text) = read_capped(&npmrc, MAX_TEXT, &mut rep) {
+    if let Some(text) = read_checked(&project, &npmrc, MAX_TEXT, &mut rep) {
         project.push(&mut rep, &npmrc, rules::check_npmrc(&text), 0, "");
     }
     rep.findings.sort_by(|a, b| b.sev.cmp(&a.sev).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)));
     Ok(rep)
+}
+
+impl Report {
+    /// Something was not checked, or there was nothing to check: "no findings" would not mean clean.
+    pub fn incomplete(&self) -> bool {
+        self.packages == 0 || self.findings.iter().any(|f| f.rule.ends_with("-not-checked") || f.rule == "package-json-unparsed")
+    }
 }
 
 pub fn max_sev(rep: &Report) -> Option<Sev> {

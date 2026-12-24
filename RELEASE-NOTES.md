@@ -1,0 +1,38 @@
+# v0.1.24
+
+## Licence change
+
+postscan is now under the MIT License plus the Commons Clause: free to use, change and share, but not to sell. Versions up to commit db5b1dc (release v0.1.23) were under the plain MIT License and stay that way.
+
+## Exit codes changed: this can change your CI
+
+A scan can now fail where v0.1.23 passed. The full table is in the README and in `postscan --help`.
+
+| Case | v0.1.23 | v0.1.24 |
+|---|---|---|
+| Dependencies not installed, but a `node_modules` deeper down exists | 0 | 2 |
+| Dependencies not installed, no `node_modules` at all | 2 | 2 |
+| Only packages linked from outside the project (pnpm global store, `npm link`), or some of them | 0 | 2 |
+| Yarn PnP with `.yarn/unplugged` packages | 0 | 2 |
+| Yarn PnP without any `node_modules` | 2 | 2 |
+| Unreadable `node_modules`, `@scope` or other folder | 0 | 2 |
+| Depth limit reached (24 levels of `node_modules`) | 0 | 2 |
+| Empty `node_modules` (0 packages) | 0 | 2 |
+| A `package.json`, install script, instruction file or `.npmrc` that is too large, unreadable or cannot be parsed | 0, or 1 with a HIGH finding | 2 |
+
+An incomplete scan exits 2 even when it has HIGH findings. All findings are still printed.
+The GitHub Action writes the number of packages scanned to its job summary.
+
+## Fixed: false clean results
+
+- `scan` run inside `node_modules` or inside a package read nothing and said clean. It now scans, including that package's own scripts.
+- A deeper `node_modules` (a test fixture) no longer stands in for dependencies that are not installed.
+- Links out of the project, unreadable folders, Yarn PnP zips and the depth limit are reported instead of skipped silently.
+- Install scripts in `.ps1`, `.cmd` and `.bat` files are read, also as UTF-16 with a byte order mark.
+
+## Smaller fixes
+
+- A path that is not valid UTF-8 no longer crashes.
+- `--help`, `-h`, `help`, `--version`, `-V` and `version` work and exit 0.
+- Unknown commands and options are named in the error.
+- A URL, a file or a missing path gets an error that says what to do.

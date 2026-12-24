@@ -5,7 +5,8 @@ use std::process::{Command, Stdio};
 #[test]
 fn a_closed_stdout_is_not_a_crash() {
     let d = tempfile::tempdir().unwrap();
-    std::fs::create_dir(d.path().join("node_modules")).unwrap();
+    std::fs::create_dir_all(d.path().join("node_modules/a")).unwrap();
+    std::fs::write(d.path().join("node_modules/a/package.json"), r#"{"name":"a"}"#).unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let o = Command::new(env!("CARGO_BIN_EXE_postscan")).args(["scan", "."]).current_dir(d.path()).stdout(writer).stderr(Stdio::piped()).output().unwrap();

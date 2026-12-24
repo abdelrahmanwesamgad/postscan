@@ -6,7 +6,15 @@ use std::process::exit;
 macro_rules! println { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }} }
 macro_rules! eprintln { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($t)*))); }} }
 
-const USAGE: &str = "usage: postscan scan [PROJECT_DIR|node_modules] [--json]\nread-only; exit 1 if any HIGH finding, 2 on usage error";
+const USAGE: &str = "usage: postscan scan [PROJECT_DIR|node_modules] [--json]
+read-only
+
+Exit code  When
+0          clean: every package found was checked, no HIGH finding
+1          HIGH: at least one HIGH finding, and everything was checked
+2          incomplete: something was not checked (not-checked or unparsed finding), with or without HIGH findings
+2          nothing scanned: no packages, no node_modules, dependencies not installed, or Yarn PnP without node_modules
+2          usage error: unknown command or option, or a path that is missing or is a file";
 
 fn esc(s: &str) -> String {
     let mut o = String::new();
@@ -67,6 +75,11 @@ fn main() {
             match scan(&path) {
                 Ok(r) => {
                     if json { print_json(&r.findings, r.packages, r.with_install_scripts, r.skipped_large) } else { print_table(&r.findings, r.packages, r.with_install_scripts, r.skipped_large) }
+                    // 1 would read as "these are all the problems", so an incomplete scan is 2 even with HIGH findings
+                    if r.incomplete() {
+                        eprintln!("postscan: INCOMPLETE scan ({} packages scanned): not a clean result, see the not-checked findings; exit 2", r.packages);
+                        exit(2);
+                    }
                     exit(if r.findings.iter().any(|f| f.sev == Sev::High) { 1 } else { 0 });
                 }
                 Err(e) => {

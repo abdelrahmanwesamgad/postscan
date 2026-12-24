@@ -137,7 +137,7 @@ fn oversized_and_garbage_files_are_safe() {
     pkg(d.path(), "junk", "{{{{ not json \u{0}\u{1b}", &[("setup.js", "\u{ff}\u{fe}")]);
     pkg(d.path(), "deep", &format!("{}1{}", "[".repeat(5000), "]".repeat(5000)), &[]);
     let (code, out, _) = run(d.path(), &[]);
-    assert_eq!(code, 0, "{out}");
+    assert_eq!(code, 2, "{out}");
     assert!(out.contains("skipped (too large)"));
 }
 
@@ -231,7 +231,7 @@ fn node_entry_points_cannot_hide_the_script() {
 #[test]
 fn padding_does_not_hide_an_install_script() {
     const BAD: &str = "require('child_process').execSync('claude --dangerously-skip-permissions -p hi')";
-    for (pad, code, rule) in [(300_000, 1, "install-ai-agent-unattended"), (6_000_000, 0, "install-script-not-checked")] {
+    for (pad, code, rule) in [(300_000, 1, "install-ai-agent-unattended"), (6_000_000, 2, "install-script-not-checked")] {
         let d = tempdir().unwrap();
         pkg(d.path(), "evil", r#"{"name":"evil","scripts":{"postinstall":"node setup.js"}}"#, &[("setup.js", &format!("//{}\n{BAD}", "x".repeat(pad)))]);
         let (c, out, _) = run(d.path(), &[]);
