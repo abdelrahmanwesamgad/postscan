@@ -28,6 +28,8 @@ pub struct Report {
     /// Package links that lead out of the project, so they were not scanned.
     outside: Vec<PathBuf>,
     truncated: bool,
+    /// Project folders reached through a link, so each is scanned once.
+    linked: std::collections::HashSet<PathBuf>,
 }
 
 fn dirs_sorted(d: &Path) -> Vec<PathBuf> {
@@ -132,6 +134,38 @@ fn node_targets(dir: &Path, t: &str) -> Vec<String> {
 
 const EXTS: [&str; 14] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".sh", ".bash", ".py", ".ps1", ".cmd", ".bat"];
 const SHELL_EXTS: [&str; 5] = [".sh", ".bash", ".ps1", ".cmd", ".bat"];
+/// Code postscan has no rules for: reported, so it cannot pass as checked.
+const UNREAD_EXTS: [&str; 9] = [".rb", ".pl", ".php", ".lua", ".vbs", ".wsf", ".exe", ".jar", ".node"];
+const UNREAD_PROGRAMS: [&str; 4] = ["ruby", "perl", "php", "lua"];
+/// Files a script may name only to read them.
+const DATA_EXTS: [&str; 12] = [".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".gz", ".tgz", ".zip", ".br"];
+/// Ways a script writes "the folder this file is in".
+const OWN_DIR: [&str; 5] = ["%~dp0", "$PSScriptRoot", "$(dirname \"$0\")", "$(dirname $0)", "${0%/*}"];
+
+fn has_one(f: &str, exts: &[&str]) -> bool {
+    let f = f.to_ascii_lowercase();
+    exts.iter().any(|e| f.ends_with(e))
+}
+
+/// The command words of a command line: `A=1 ./x y && ruby z` -> (`./x`, `./x y`), (`ruby`, `ruby z`).
+fn command_words(cmd: &str) -> impl Iterator<Item = (&str, &str)> {
+    cmd.split([';', '&', '|', '(', '\n']).filter_map(|seg| {
+        let word = seg.split_whitespace().find(|w| !w.contains('=') || w.contains('/'))?;
+        Some((word.trim_matches(['"', '\'']), seg.trim()))
+    })
+}
+
+/// The first part of a command that runs a language postscan does not read.
+fn unread_program(cmd: &str) -> Option<&str> {
+    command_words(cmd).find(|(w, _)| UNREAD_PROGRAMS.contains(&w.rsplit(['/', '\\']).next().unwrap_or(w).trim_end_matches(".exe"))).map(|(_, seg)| seg)
+}
+
+/// Commands written as strings in a script: `execSync('node ./x.js')`.
+fn string_commands(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['"', '\'', '`', '\n']).filter(|t| {
+        t.len() <= 200 && t.split_once(' ').is_some_and(|(w, _)| matches!(w, "node" | "sh" | "bash" | "python" | "python3") || UNREAD_PROGRAMS.contains(&w))
+    })
+}
 
 /// `binding.gyp` and the files it includes.
 fn is_gyp(f: &str) -> bool {
@@ -162,7 +196,15 @@ fn script_refs(dir: &Path, base: &str, cmd: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     let mut bases = vec![base.to_string()];
     let (mut after_node, mut after_cd, mut after_sh) = (false, false, false);
-    for t in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
+    let mut own = cmd.to_string();
+    for d in OWN_DIR {
+        own = own.replace(d, "./");
+    }
+    // `bin/tool` runs a file of the package, as `./bin/tool` does
+    for (w, _) in command_words(&own).filter(|(w, _)| w.contains('/') && !w.starts_with('/')) {
+        v.extend(inside(format!("{base}/{w}").trim_start_matches('/')));
+    }
+    for t in own.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')) {
         let t = t.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/"); // Windows paths
         let t = t.as_str();
         if t.is_empty() || ((after_node || after_sh) && t.starts_with('-')) {
@@ -180,7 +222,7 @@ fn script_refs(dir: &Path, base: &str, cmd: &str) -> Vec<String> {
         }
         for b in &bases {
             let Some(p) = inside(&format!("{}{t}", if b.is_empty() { String::new() } else { format!("{b}/") })) else { continue };
-            v.extend(if EXTS.iter().any(|e| p.ends_with(e)) || sh_arg && !node_arg { vec![p] } else if node_arg { node_targets(dir, &p) } else { continue });
+            v.extend(if has_one(&p, &EXTS) || has_one(&p, &UNREAD_EXTS) || sh_arg && !node_arg { vec![p] } else if node_arg { node_targets(dir, &p) } else { continue });
         }
     }
     v
@@ -214,7 +256,7 @@ fn quoted_refs(file: &str, text: &str) -> Vec<String> {
         let after_dir = std::mem::replace(&mut before, t).trim_end().trim_end_matches('+').trim_end().ends_with("__dirname");
         let from_dir = t.strip_prefix("${__dirname}/").or_else(|| t.strip_prefix('/').filter(|_| after_dir));
         let t = from_dir.unwrap_or(t);
-        let ext = EXTS.iter().any(|e| t.ends_with(e));
+        let ext = EXTS.iter().any(|e| t.ends_with(e)) || has_one(t, &UNREAD_EXTS);
         let relative = from_dir.is_some() || t.starts_with("./") || t.starts_with("../");
         // `.d.ts` files only hold types and never run
         if t.len() > 200 || [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| t.ends_with(e)) || !(ext || relative) || t.starts_with('/') || t.contains(char::is_whitespace) {
@@ -231,7 +273,8 @@ fn quoted_refs(file: &str, text: &str) -> Vec<String> {
     v
 }
 
-fn package(dir: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report) {
+/// `own`: a project folder reached through a link. Its instruction files and `node_modules` are the project's own.
+fn package(dir: &Path, root: &Path, base: &Path, depth: usize, own: bool, rep: &mut Report) {
     if rep.packages >= MAX_PACKAGES || depth > MAX_DEPTH {
         rep.truncated = true;
         return;
@@ -258,11 +301,13 @@ fn package(dir: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report)
             let h = Hit { sev: Sev::Medium, line: 1, rule: "package-json-unparsed", msg: "package.json is over 2 MB or could not be parsed, so its install scripts were not checked".into(), fix: "open the file and check its scripts by hand" };
             ctx.push(rep, &pj, vec![h], 0, "");
         }
-        lifecycle(&ctx, dir, &pj, parsed.as_ref().and_then(|j| j.get("scripts")), rep);
-        instructions(&ctx, dir, rep);
+        lifecycle(&ctx, dir, &pj, parsed.as_ref().and_then(|j| j.get("scripts")), own, rep);
+        if !own {
+            instructions(&ctx, dir, rep);
+        }
     }
     let nm = dir.join("node_modules");
-    if real_dir(&nm) {
+    if !own && real_dir(&nm) {
         node_modules(&nm, root, base, depth + 1, rep);
     }
 }
@@ -270,10 +315,15 @@ fn package(dir: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report)
 /// Distance of a file reached only through the package.json: further than any real chain of loads.
 const LISTED: usize = 1_000_000;
 
-fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Report) {
+fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, own: bool, rep: &mut Report) {
     let mut any = false;
     let mut files: Vec<(String, String, usize)> = vec![]; // (path, how it is reached, loads in between), read in order while it grows
-    for key in LIFECYCLE {
+    let unread = |what: &str| {
+        let msg = format!("install script runs {}, which postscan does not read", clean(what));
+        vec![Hit { sev: Sev::Medium, line: 1, rule: "install-script-not-checked", msg, fix: "read it by hand before installing, or install with --ignore-scripts" }]
+    };
+    // npm also runs `prepare` for a linked folder
+    for key in LIFECYCLE.iter().chain(own.then_some(&"prepare")) {
         let mut names = vec![key.to_string()];
         let mut i = 0;
         while i < names.len() {
@@ -287,6 +337,9 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
             // inline hits all sit on line 1 of the command string; report at the JSON line of the script
             let via = if name == **key { format!(" [package.json scripts.{key}]") } else { format!(" [package.json scripts.{name}, run by scripts.{key}]") };
             ctx.push(rep, pj, hits, n.line.saturating_sub(1), &via);
+            if let Some(c) = unread_program(cmd) {
+                ctx.push(rep, pj, unread(c), n.line.saturating_sub(1), &via);
+            }
             files.extend(script_refs(dir, "", cmd).into_iter().chain(quoted_refs("", cmd)).map(|f| (f, format!(" [run by scripts.{key}]"), 0)));
             // `npm run x` also runs `prex` and `postx`
             for x in script_names(cmd).into_iter().flat_map(|x| [x.to_string(), format!("pre{x}"), format!("post{x}")]) {
@@ -307,6 +360,9 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
     // scripts read their package.json for a version; the files it lists do not run because of that.
     // They come last, so a file that is also really loaded is judged by that route.
     let mut listed = vec![];
+    // unread files are reported only if something runs them: a script may name a binary just to copy or replace it
+    let mut run: std::collections::HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
+    let mut not_read: Vec<(String, &str, String)> = vec![];
     while i < files.len() || !listed.is_empty() {
         if i == files.len() {
             files.append(&mut listed);
@@ -315,7 +371,13 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
         i += 1;
         let f = dir.join(&r);
         let link = is_symlink(&f);
-        if !seen.insert(r.clone()) || !link && (real_file_len(&f).is_none() || !has_ext(&r) && is_binary(&f)) {
+        if !seen.insert(r.clone()) || !link && real_file_len(&f).is_none() {
+            continue;
+        }
+        if !link && !has_ext(&r) && is_binary(&f) {
+            if !has_one(&r, &DATA_EXTS) {
+                not_read.push((r, "a binary file", via));
+            }
             continue;
         }
         let not_checked = |msg: &str| vec![Hit { sev: Sev::Medium, line: 1, rule: "install-script-not-checked", msg: msg.into(), fix: "read it by hand before installing, or install with --ignore-scripts" }];
@@ -328,17 +390,35 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
             ctx.push(rep, &f, not_checked("install script is over 5 MB, a symlink or cannot be read, so it was not checked"), 0, &via);
             continue;
         };
+        if has_one(&r, &UNREAD_EXTS) {
+            not_read.push((r.clone(), "this file", via.clone()));
+        }
         let mut hits = rules::check_script_text(&text);
         let here = r.rsplit_once('/').map_or("", |(d, _)| d);
         let mut refs = vec![];
         if is_shell(&r, &text) {
             hits.extend(rules::check_shell(&text));
-            for l in text.lines() {
+            for (i, l) in text.lines().enumerate() {
+                if let Some(c) = unread_program(l).filter(|_| !l.trim_start().starts_with('#')) {
+                    ctx.push(rep, &f, unread(c), i, &via);
+                }
                 refs.extend(script_refs(dir, "", l));
                 refs.extend(script_refs(dir, here, l));
+                run.extend(script_refs(dir, "", l).into_iter().chain(script_refs(dir, here, l)));
             }
         } else {
             refs = quoted_refs(&r, &text);
+            let calls: Vec<&str> = text.lines().filter(|l| ["require(", "import", "spawn", "exec", "fork("].iter().any(|c| l.contains(c))).collect();
+            run.extend(quoted_refs(&r, &calls.join("\n")));
+            for c in string_commands(&text) {
+                if unread_program(c).is_some() {
+                    ctx.push(rep, &f, unread(c), 0, &via);
+                }
+                for x in script_refs(dir, "", c).into_iter().chain(script_refs(dir, here, c)) {
+                    run.insert(x.clone());
+                    refs.push(x);
+                }
+            }
         }
         if is_gyp(&r) {
             for (i, l) in text.lines().enumerate() {
@@ -363,6 +443,9 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, rep: &mut Re
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
         let (to, far) = if r == "package.json" { (&mut listed, LISTED) } else { (&mut files, far + 1) };
         to.extend(refs.into_iter().filter(|x| !seen.contains(x)).map(|x| (x, via.clone(), far)));
+    }
+    for (r, what, via) in not_read.into_iter().filter(|x| run.contains(&x.0)) {
+        ctx.push(rep, &dir.join(&r), unread(what), 0, &via);
     }
     for (f, mut hits, via, only_listed) in deep {
         for h in hits.iter_mut().filter(|_| only_listed || followed > BIG) {
@@ -395,10 +478,19 @@ fn instructions(ctx: &Ctx, dir: &Path, rep: &mut Report) {
 
 /// Symlinks are never followed (pnpm's real copies live under .pnpm), but one that leads out of the project
 /// (pnpm's global store, `npm link`) is code that runs and is not scanned here.
-fn note_link(p: &Path, base: &Path, rep: &mut Report) {
-    if is_symlink(p) && fs::canonicalize(p).is_ok_and(|t| t.is_dir() && !t.starts_with(base)) {
+/// A link to a folder of the project (`file:./vendor/x`, a workspace) is code npm runs scripts for, so it is scanned.
+fn note_link(p: &Path, root: &Path, base: &Path, rep: &mut Report) {
+    let Some(t) = fs::canonicalize(p).ok().filter(|t| is_symlink(p) && t.is_dir()) else { return };
+    let Ok(inner) = t.strip_prefix(base) else {
         rep.outside.push(p.to_path_buf());
+        return;
+    };
+    // under a node_modules it is walked anyway
+    if inner.as_os_str().is_empty() || inner.components().any(|c| c.as_os_str() == "node_modules") || !rep.linked.insert(t.clone()) {
+        return;
     }
+    let dir = if fs::canonicalize(root).is_ok_and(|r| r == base) { root.join(inner) } else { t.clone() };
+    package(&dir, root, base, 0, true, rep);
 }
 
 fn node_modules(nm: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Report) {
@@ -412,7 +504,7 @@ fn node_modules(nm: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Rep
     for p in dirs_sorted(nm) {
         if !real_dir(&p) {
             if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-                note_link(&p, base, rep);
+                note_link(&p, root, base, rep);
             }
             continue;
         }
@@ -435,27 +527,31 @@ fn node_modules(nm: &Path, root: &Path, base: &Path, depth: usize, rep: &mut Rep
             }
             for q in dirs_sorted(&p) {
                 if real_dir(&q) {
-                    package(&q, root, base, depth, rep);
+                    package(&q, root, base, depth, false, rep);
                 } else {
-                    note_link(&q, base, rep);
+                    note_link(&q, root, base, rep);
                 }
             }
         } else {
-            package(&p, root, base, depth, rep);
+            package(&p, root, base, depth, false, rep);
         }
     }
 }
 
-/// The project's own `node_modules` and those of its workspaces (`packages/a/node_modules`).
-fn find_node_modules(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, denied: &mut Vec<PathBuf>) {
+/// The project's own `node_modules` and those of its workspaces, however deep. Symlinks are not entered, so no loops.
+fn find_node_modules(dir: &Path, out: &mut Vec<PathBuf>, denied: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
     if fs::read_dir(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
         denied.push(dir.to_path_buf());
     }
-    for p in dirs_sorted(dir).into_iter().filter(|p| real_dir(p)) {
+    for p in dirs_sorted(dir) {
         if p.ends_with("node_modules") {
-            out.push(p);
-        } else if depth < 6 && !p.ends_with(".git") {
-            find_node_modules(&p, depth + 1, out, denied);
+            if real_dir(&p) {
+                out.push(p);
+            } else if is_symlink(&p) {
+                links.push(p);
+            }
+        } else if real_dir(&p) && !p.ends_with(".git") {
+            find_node_modules(&p, out, denied, links);
         }
     }
 }
@@ -496,9 +592,9 @@ pub fn scan(root: &Path) -> Result<Report, String> {
     }
     let inside_nm = !is_nm && real.components().any(|c| c.as_os_str() == "node_modules");
     let pnp = [".pnp.cjs", ".pnp.js"].iter().map(|n| root.join(n)).find(|p| p.is_file());
-    let (mut nms, mut denied) = (vec![], vec![]);
+    let (mut nms, mut denied, mut links) = (vec![], vec![], vec![]);
     if !is_nm {
-        find_node_modules(root, 0, &mut nms, &mut denied);
+        find_node_modules(root, &mut nms, &mut denied, &mut links);
     }
     // links may point anywhere inside the project: the folder that holds node_modules
     let base = if is_nm { real.parent().unwrap_or(&real) } else { &real };
@@ -506,7 +602,7 @@ pub fn scan(root: &Path) -> Result<Report, String> {
     if is_nm {
         node_modules(root, root, base, 0, &mut rep);
     } else if inside_nm && root.join("package.json").is_file() {
-        package(root, root, base, 0, &mut rep); // one installed package: its own scripts count too
+        package(root, root, base, 0, false, &mut rep); // one installed package: its own scripts count too
     } else if inside_nm && real.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@')) {
         node_modules(root, root, base, 0, &mut rep);
     } else {
@@ -522,6 +618,8 @@ pub fn scan(root: &Path) -> Result<Report, String> {
             node_modules(nm, root, base, 0, &mut rep);
         }
     }
+    // a workspace's `node_modules` that is a link leading out of the project
+    rep.outside.extend(links.into_iter().filter(|l| fs::canonicalize(l).is_ok_and(|t| !t.starts_with(base))));
     for d in &denied {
         not_checked_folder(root, d, "this folder cannot be read, so any node_modules in it was not checked", &mut rep);
     }

@@ -17,11 +17,12 @@ A scan can now fail where v0.1.23 passed. The full table is in the README and in
 | Yarn PnP without any `node_modules` | 2 | 2 |
 | Unreadable `node_modules`, `@scope` or other folder | 0 | 2 |
 | Depth limit reached (24 levels of `node_modules`) | 0 | 2 |
+| An install script runs Ruby, Perl, PHP, Lua, a binary or another file postscan does not read | 0, or 1 with a HIGH finding | 2 |
 | Empty `node_modules` (0 packages) | 0 | 2 |
 | A `package.json`, install script, instruction file or `.npmrc` that is too large, unreadable or cannot be parsed | 0, or 1 with a HIGH finding | 2 |
 
 An incomplete scan exits 2 even when it has HIGH findings. All findings are still printed.
-A too-large file inside a dependency counts as incomplete too. On 13 freshly installed trees (below 1,000 packages each, npm, npm workspaces and pnpm) none had such a file, and every exit code matched v0.1.23.
+A too-large file inside a dependency counts as incomplete too. On 13 freshly installed trees (below 1,000 packages each, npm, npm workspaces and pnpm) none had such a file, and every exit code matched v0.1.23 (checked again with the final code).
 The GitHub Action writes the number of packages scanned to its job summary.
 
 ## Fixed: false clean results
@@ -29,6 +30,9 @@ The GitHub Action writes the number of packages scanned to its job summary.
 - `scan` run inside `node_modules` or inside a package read nothing and said clean. It now scans, including that package's own scripts.
 - A deeper `node_modules` (a test fixture) no longer stands in for dependencies that are not installed.
 - Links out of the project, unreadable folders, Yarn PnP zips and the depth limit are reported instead of skipped silently.
+- A folder of the project linked into `node_modules` (`file:./vendor/x`, a workspace) is scanned, with its `prepare` script.
+- Workspaces are found at any depth, not only 6 folders.
+- Commands written as strings in a script (`execSync('node ./x.js')`), commands like `bin/tool`, and paths written with `%~dp0`, `$PSScriptRoot` or `$(dirname "$0")` are followed.
 - Install scripts in `.ps1`, `.cmd` and `.bat` files are read, also as UTF-16 with a byte order mark.
 
 ## Smaller fixes
