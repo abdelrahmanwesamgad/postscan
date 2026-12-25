@@ -290,6 +290,10 @@ fn package(dir: &Path, root: &Path, base: &Path, depth: usize, own: bool, rep: &
         // npm strips a leading BOM before parsing
         let parsed = text.as_deref().and_then(|t| json::parse(t.trim_start_matches('\u{FEFF}')).ok());
         let mut name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // node_modules/@scope/pkg: the folder name alone drops the scope
+        if let Some(scope) = dir.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()).filter(|n| n.starts_with('@')) {
+            name = format!("{scope}/{name}");
+        }
         if let Some(n) = parsed.as_ref().and_then(|j| j.get("name")).and_then(|n| n.str()) {
             name = n.to_string();
         }

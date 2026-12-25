@@ -91,7 +91,7 @@ fn main() {
         Some("--version" | "-V" | "version") => println!("postscan {}", env!("CARGO_PKG_VERSION")),
         other => {
             if let Some(x) = other {
-                eprintln!("postscan: unknown command {0}. Did you mean `postscan scan {0}`?", clean(x));
+                eprintln!("postscan: unknown command {0}: did you mean `postscan scan {0}`?", clean(x));
             }
             eprintln!("{USAGE}");
             exit(2);

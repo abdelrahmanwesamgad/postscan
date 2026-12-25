@@ -432,3 +432,11 @@ fn files_only_named_in_package_json_are_not_high_unless_really_loaded() {
     // listed there too, but loaded for real by a longer route
     assert_eq!(level("require('./package.json').version; require('./mid.js')", "require('./dist/a.js')"), "HIGH");
 }
+
+#[test]
+fn unparsable_scoped_package_keeps_its_scope() {
+    let d = tempdir().unwrap();
+    pkg(d.path(), "@sc/ok", "{not json", &[]);
+    let (_, out, err) = run(d.path(), &[]);
+    assert!(out.contains("package @sc/ok"), "{out}{err}");
+}
