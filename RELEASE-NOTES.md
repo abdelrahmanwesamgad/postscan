@@ -1,3 +1,12 @@
+# v0.1.25
+
+Exit codes are the same as in v0.1.24.
+
+## Fixed
+
+- A scoped package (`@scope/name`) whose package.json cannot be parsed is now named `@scope/name` in the report, not just `name`.
+- The message for a forgotten `scan` (`postscan .`) no longer ends in a double period.
+
 # v0.1.24
 
 ## Licence change
