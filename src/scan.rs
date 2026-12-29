@@ -308,6 +308,7 @@ fn package(dir: &Path, root: &Path, base: &Path, depth: usize, own: bool, rep: &
         lifecycle(&ctx, dir, &pj, parsed.as_ref().and_then(|j| j.get("scripts")), own, rep);
         if !own {
             instructions(&ctx, dir, rep);
+            mcp(&ctx, dir, parsed.as_ref().is_some_and(declares_mcp), rep);
         }
     }
     let nm = dir.join("node_modules");
@@ -441,7 +442,7 @@ fn lifecycle(ctx: &Ctx, dir: &Path, pj: &Path, scripts: Option<&N>, own: bool, r
                 }
             }
         }
-        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress" | "install-hidden-code" | "install-runs-download" | "install-env-egress"));
+        let (far_hits, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| far > NEAR && matches!(h.rule, "install-writes-agent-config" | "install-credential-egress" | "install-hidden-code" | "install-runs-download" | "install-env-egress" | "install-plants-in-project" | "install-publishes"));
         ctx.push(rep, &f, hits, 0, &via);
         deep.push((f, far_hits, via.clone(), far >= LISTED));
         let via = if via.contains(", via ") { via } else { via.replace(']', &format!(", via {}]", clean(&r))) };
@@ -477,6 +478,60 @@ fn instructions(ctx: &Ctx, dir: &Path, rep: &mut Report) {
     for f in files {
         let Some(text) = read_checked(ctx, &f, MAX_TEXT, rep) else { continue };
         ctx.push(rep, &f, rules::check_instructions(&text), 0, "");
+    }
+}
+
+/// The package says it is an MCP server: by its name, its keywords or the SDK it depends on.
+fn declares_mcp(pj: &N) -> bool {
+    let says = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "mcp" | "fastmcp" | "modelcontextprotocol")) || s.contains("model-context-protocol")
+    };
+    pj.get("name").and_then(|n| n.str()).is_some_and(says)
+        || pj.get("keywords").is_some_and(|k| k.arr().iter().filter_map(|k| k.str()).any(says))
+        || ["dependencies", "peerDependencies", "optionalDependencies"].iter().any(|d| pj.get(d).is_some_and(|d| d.obj().iter().any(|(k, _)| says(k))))
+}
+
+/// The JavaScript, TypeScript, JSON and Python files of a package, without its `node_modules`; `false` if there are too many.
+fn source_files(dir: &Path) -> (Vec<PathBuf>, bool) {
+    const SOURCE: &[&str] = &[".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".json", ".py"];
+    let (mut out, mut dirs) = (vec![], vec![(dir.to_path_buf(), 0)]);
+    while let Some((d, depth)) = dirs.pop() {
+        for p in dirs_sorted(&d) {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if real_dir(&p) {
+                if name != "node_modules" && depth < MAX_DEPTH {
+                    dirs.push((p, depth + 1));
+                }
+            } else if has_one(&name, SOURCE) && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) && real_file_len(&p).is_some() {
+                if out.len() == MAX_FOLLOWED {
+                    return (out, false);
+                }
+                out.push(p);
+            }
+        }
+    }
+    (out, true)
+}
+
+/// Tool descriptions of a package that is an MCP server, by its package.json or by a file that lists tools.
+fn mcp(ctx: &Ctx, dir: &Path, declared: bool, rep: &mut Report) {
+    let (files, all) = source_files(dir);
+    let lists = |f: &PathBuf| real_file_len(f).is_some_and(|l| l <= MAX_SCRIPT) && fs::read(f).is_ok_and(|b| rules::lists_tools(&decode(&b)));
+    if !declared && !files.iter().any(lists) {
+        return;
+    }
+    let not_all = |rule, msg: &str| vec![Hit { sev: Sev::Medium, line: 1, rule, msg: msg.into(), fix: "read it by hand" }];
+    if !all {
+        ctx.push(rep, dir, not_all("package-not-checked", "this MCP server has over 5000 source files; the tool descriptions in the rest were not checked"), 0, "");
+    }
+    for f in files {
+        let Some(text) = read_checked(ctx, &f, MAX_SCRIPT, rep) else { continue };
+        let (found, whole) = rules::check_mcp(&text);
+        ctx.push(rep, &f, found.into_iter().collect(), 0, "");
+        if !whole {
+            ctx.push(rep, &f, not_all("file-not-checked", "this file has too many descriptions to check them all"), 0, "");
+        }
     }
 }
 

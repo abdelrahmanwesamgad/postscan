@@ -1,3 +1,11 @@
+# Unreleased
+
+- New rule `install-plants-in-project`: an install script that writes into the project that installs it. HIGH for CI workflows and editor auto-run files (`.vscode/tasks.json`, `.envrc`), MEDIUM for git hooks and `package.json` scripts.
+- New rule `install-publishes`, HIGH: an install script that publishes or pushes with your logins (`npm publish`, `git push`, `cargo publish`, `gh repo create`, ...).
+- New rule `mcp-tool-orders`, HIGH: an MCP server whose tool descriptions give the model orders.
+- A scan now reads the source files of every package to find MCP servers, so it takes longer. A source file of an MCP server over 5 MB is reported as `file-not-checked` (exit 2).
+- Not yet run on real trees: false alarms and scan time of these rules are not measured.
+
 # v0.1.27
 
 - New rule `install-writes-shell-startup`: an install script that writes to `.bashrc`, `.zshrc`, `$PROFILE` and the like. MEDIUM, and HIGH when the script also holds a download command.

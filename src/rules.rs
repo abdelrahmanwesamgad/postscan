@@ -105,6 +105,240 @@ fn command_word(seg: &str) -> Option<String> {
     None
 }
 
+fn drop_printed(text: &str, hits: &mut Vec<Hit>) {
+    if hits.iter().any(|h| matches!(h.rule, "install-publishes" | "install-plants-in-project")) {
+        let printed = printed_lines(text);
+        hits.retain(|h| !matches!(h.rule, "install-publishes" | "install-plants-in-project") || !printed.contains(&h.line));
+    }
+}
+
+fn publish_hit(n: usize, what: &str) -> Hit {
+    hit(Sev::High, n, "install-publishes", format!("install script runs `{what}`, which publishes or changes things with your logins"), "worms spread this way; do not install it, and if you already did, check your packages and repositories and rotate your tokens")
+}
+
+/// The part of a shell command before its comment. A quote that never closes hides no comment, so nothing after it is lost.
+fn without_comment(cmd: &str) -> &str {
+    let (mut q, mut space) = (None::<char>, true);
+    for (i, c) in cmd.char_indices() {
+        match q {
+            Some(k) if c == k => q = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') => q = Some(c),
+            None if c == '#' && space => return &cmd[..i],
+            None => {}
+        }
+        space = c.is_whitespace();
+    }
+    cmd
+}
+
+/// `npm publish`, `git push`, `gh api -X POST` and the like, for one shell segment. Dry runs do not count.
+fn publishes(seg: &str) -> Option<String> {
+    let words = shell_words(seg);
+    let mut t = words.iter().map(String::as_str).skip_while(|w| {
+        is_env_assign(w) || w.starts_with('-') || matches!(*w, "sudo" | "env" | "exec" | "nohup" | "time" | "command" | "npx" | "bunx" | "then" | "do" | "else" | "if" | "!" | "{" | "call")
+    });
+    let first = t.next()?.to_ascii_lowercase();
+    let mut tool = program(&first).trim_end_matches(".cmd");
+    if first.contains("npm_execpath") {
+        tool = "npm";
+    }
+    let mut rest: Vec<&str> = t.take(64).collect();
+    if matches!(tool, "python" | "python3" | "py") && rest.starts_with(&["-m", "twine"]) {
+        (tool, rest) = ("twine", rest.split_off(2));
+    }
+    if rest.iter().any(|a| matches!(*a, "--dry-run" | "--dry-run=true" | "--help" | "-h")) {
+        return None;
+    }
+    // the words that are not options, nor the values of options
+    let takes_value: &[&str] = match tool {
+        "npm" | "pnpm" | "yarn" | "bun" => &["--registry", "--tag", "--access", "--otp", "--prefix", "-C", "--userconfig", "-w", "--workspace", "--filter", "-F", "--dir", "--cwd", "--loglevel"],
+        "git" => &["-C", "-c", "--git-dir", "--work-tree", "--namespace"],
+        "docker" | "podman" => &["-H", "--host", "--context", "--config", "-l", "--log-level", "-f", "--file"],
+        "cargo" => &["--manifest-path", "--config", "--color", "-Z"],
+        "gh" => &["-R", "--repo", "--hostname"],
+        _ => &[],
+    };
+    let mut args = vec![];
+    let mut skip = false;
+    for a in &rest {
+        if std::mem::replace(&mut skip, takes_value.contains(a)) || a.starts_with(['-', '+']) {
+            continue;
+        }
+        args.push(*a);
+    }
+    let a = |i: usize| args.get(i).copied().unwrap_or("");
+    let found = match tool {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            // `yarn npm publish`, `yarn workspace x publish`
+            let k = match a(0) { "npm" | "recursive" | "multi" => 1, "workspace" => 2, _ => 0 };
+            matches!(
+                (a(k), a(k + 1)),
+                ("publish", _)
+                    | ("token", "create" | "revoke" | "delete" | "rm" | "remove")
+                    | ("owner" | "author", "add" | "rm" | "remove")
+                    | ("access", "set" | "grant" | "revoke" | "public" | "restricted" | "2fa-required" | "2fa-not-required")
+            )
+        }
+        "cargo" => a(0) == "publish",
+        "twine" => a(0) == "upload",
+        "gem" => a(0) == "push",
+        "docker" | "podman" => a(0) == "push" || matches!(a(0), "image" | "compose" | "manifest") && a(1) == "push" || a(0) == "buildx" && rest.contains(&"--push"),
+        "git" => a(0) == "push" || a(0) == "subtree" && a(1) == "push",
+        "gh" => a(0) == "repo" && a(1) == "create" || a(0) == "api" && gh_api_writes(&rest),
+        _ => false,
+    };
+    found.then(|| std::iter::once(tool).chain(args.iter().take(2).copied()).collect::<Vec<_>>().join(" "))
+}
+
+/// `gh api` sends a GET unless a method or a field says otherwise. A GraphQL query is a POST that only reads.
+fn gh_api_writes(rest: &[&str]) -> bool {
+    let method = rest.iter().enumerate().find_map(|(i, a)| {
+        if matches!(*a, "-X" | "--method") {
+            rest.get(i + 1).copied()
+        } else {
+            a.strip_prefix("--method=").or_else(|| a.strip_prefix("-X"))
+        }
+    });
+    if let Some(m) = method {
+        return ["post", "put", "patch", "delete"].contains(&m.to_ascii_lowercase().as_str());
+    }
+    if rest.contains(&"graphql") {
+        return rest.iter().any(|a| a.contains("mutation"));
+    }
+    rest.iter().any(|a| matches!(*a, "-f" | "-F" | "--field" | "--raw-field" | "--input") || ["--field=", "--raw-field=", "--input="].iter().any(|p| a.starts_with(p)))
+}
+
+/// A string literal at the start of `s`, at most 500 bytes of it, and what follows it.
+fn literal(s: &str) -> Option<(&str, &str)> {
+    let q = s.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let mut escaped = false;
+    for (i, c) in s.char_indices().skip(1) {
+        if i > 500 {
+            return Some((&s[1..i], ""));
+        }
+        if c == q && !escaped {
+            return Some((&s[1..i], &s[i + 1..]));
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    Some((&s[1..], ""))
+}
+
+/// The command a call starts: `'git push'`, `'git', ['push']` or `['git', 'push']`.
+fn call_command(args: &str) -> Option<String> {
+    let args = args.trim_start();
+    let (mut cmd, mut rest) = match literal(args) {
+        Some((c, r)) => (c.to_string(), r.trim_start().strip_prefix(',').unwrap_or("").trim_start()),
+        None => (String::new(), args),
+    };
+    if let Some(mut list) = rest.strip_prefix('[') {
+        for _ in 0..32 {
+            list = list.trim_start_matches([' ', ',', '\t']);
+            let Some((item, r)) = literal(list) else { break };
+            cmd.push(' ');
+            cmd.push_str(item);
+            rest = r;
+            list = rest;
+        }
+    }
+    Some(cmd).filter(|c| !c.is_empty())
+}
+
+/// What a line of JavaScript or Python publishes: the command is in the call itself, or in a variable set from a string.
+fn publishes_in_code(line: &str, vars: &mut std::collections::HashMap<String, String>) -> Option<String> {
+    const RUNNERS: &[&str] = &["exec", "execsync", "execfile", "execfilesync", "spawn", "spawnsync", "system", "popen", "run", "check_call", "check_output", "call", "execa", "execacommand", "execacommandsync"];
+    let t = line.trim_start();
+    if t.starts_with("//") || t.starts_with('#') || t.starts_with('*') || t.starts_with("/*") {
+        return None;
+    }
+    let command = |c: &str| segments(without_comment(c)).iter().find_map(|s| publishes(s));
+    if let Some((l, r)) = t.split_once('=') {
+        if let (Some(name), Some((value, _))) = (idents(l).last(), literal(r.trim_start())) {
+            match command(value) {
+                Some(what) if vars.len() < 100 => drop(vars.insert(name.to_string(), what)),
+                _ => drop(vars.remove(name)),
+            }
+        }
+    }
+    let printed = PRINTS.iter().any(|p| t.starts_with(p));
+    let (mut quote, mut escaped) = (None::<char>, false);
+    for (i, c) in line.char_indices() {
+        // in a printed line, a call written inside the text is only text
+        let quoted = printed && quote.is_some();
+        match quote {
+            Some(q) if c == q && !escaped => quote = None,
+            None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
+            _ => {}
+        }
+        escaped = c == '\\' && !escaped;
+        if quoted {
+            continue;
+        }
+        let before = &line[..i];
+        let args = if c == '(' {
+            let name_len = before.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if !RUNNERS.iter().any(|r| before[i - name_len..].eq_ignore_ascii_case(r)) {
+                continue;
+            }
+            &line[i + 1..]
+        } else if c == '`' && before.ends_with('$') {
+            &line[i..] // zx and Bun: $`git push`
+        } else {
+            continue;
+        };
+        if let Some(what) = call_command(args).and_then(|c| command(&c)) {
+            return Some(what);
+        }
+        if literal(args.trim_start()).is_none() {
+            let first: String = args.chars().take_while(|c| !matches!(c, ',' | ')')).take(100).collect();
+            let what = idents(&first).next().and_then(|v| vars.get(v)).cloned();
+            if what.is_some() {
+                return what;
+            }
+        }
+    }
+    None
+}
+
+/// Lines that are only printed: a here-document `cat` shows, or a quoted text `echo` shows over several lines.
+/// One that never ends hides nothing, and only the two new rules look at this.
+fn printed_lines(text: &str) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i].trim_start();
+        i += 1;
+        // `cat <<EOF > run.sh` saves a script that may run later, so it still counts
+        if l.starts_with("cat ") && !l.contains(['|', '>']) {
+            let Some((_, r)) = l.split_once("<<") else { continue };
+            let end = r.trim_start_matches(['-', ' ']).split_whitespace().next().unwrap_or("").trim_matches(['"', '\'', '\\']);
+            if let Some(n) = lines[i..].iter().position(|l| l.trim() == end).filter(|_| !end.is_empty()) {
+                out.extend(i + 1..=i + n);
+                i += n + 1;
+            }
+        } else if let Some(r) = l.strip_prefix("echo ").or_else(|| l.strip_prefix("printf ")) {
+            let r = r.trim_start_matches("-e ").trim_start();
+            let Some(q) = r.chars().next().filter(|c| matches!(c, '"' | '\'')) else { continue };
+            let odd = |l: &str| l.replace("\\\\", "").replace(&format!("\\{q}"), "").matches(q).count() % 2 == 1;
+            if !odd(r) {
+                continue;
+            }
+            // the text ends at the next line with a lone quote, and that line has to end with it
+            if let Some(n) = lines[i..].iter().position(|l| odd(l)) {
+                if lines[i + n].trim_end().ends_with(q) {
+                    // `$(…)` and backticks run inside double quotes
+                    out.extend((i..i + n).filter(|&k| q == '\'' || !lines[k].contains("$(") && !lines[k].contains('`')).map(|k| k + 1));
+                    out.insert(i + n + 1);
+                }
+                i += n + 1;
+            }
+        }
+    }
+    out
+}
+
 /// Rules for one lifecycle-script command string (or a line of a shell script): AI CLI launch, pipe-to-shell.
 pub fn check_command(cmd: &str, line: usize) -> Vec<Hit> {
     let mut out = check_command_at(cmd, line, 0);
@@ -289,6 +523,7 @@ pub fn check_shell(text: &str) -> Vec<Hit> {
         }
     }
     out.extend(check_command(&cur, at));
+    drop_printed(text, &mut out);
     // comments can hold a lone apostrophe, which would look like an open quote
     let code: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
     for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')) {
@@ -374,6 +609,9 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
     if depth == 0 && !out.iter().any(|h| h.rule == "install-hidden-code") {
         out.extend(indirect_writes(cmd).into_iter().filter(|h| h.rule == "install-hidden-code").take(1).map(|h| Hit { line, ..h }));
     }
+    if let Some(what) = segments(without_comment(cmd)).iter().find_map(|s| publishes(s)) {
+        out.push(publish_hit(line, &what));
+    }
     for seg in segments(cmd) {
         let Some(w) = command_word(&seg) else { continue };
         let wl = w.to_ascii_lowercase();
@@ -396,14 +634,25 @@ fn check_command_at(cmd: &str, line: usize, depth: usize) -> Vec<Hit> {
 }
 
 // What a piece of code names: bits, so that the parts of a path can come from different variables.
-const AGENT_DIR: u8 = 1;
-const SETTINGS: u8 = 2;
-const CODEX: u8 = 4;
-const TOML: u8 = 8;
-const CONFIG: u8 = 16;
-const INSTRUCTIONS: u8 = 32;
-const DECODED: u8 = 64;
-const SHELL_STARTUP: u8 = 128;
+const AGENT_DIR: u32 = 1;
+const SETTINGS: u32 = 2;
+const CODEX: u32 = 4;
+const TOML: u32 = 8;
+const CONFIG: u32 = 16;
+const INSTRUCTIONS: u32 = 32;
+const DECODED: u32 = 64;
+const SHELL_STARTUP: u32 = 128;
+// parts of the project that installs the package
+const PROJECT: u32 = 1 << 8;
+const GITHUB: u32 = 1 << 9;
+const WORKFLOWS: u32 = 1 << 10;
+const CI_FILE: u32 = 1 << 11;
+const VSCODE: u32 = 1 << 12;
+const TASKS: u32 = 1 << 13;
+const ENVRC: u32 = 1 << 14;
+const GIT_DIR: u32 = 1 << 15;
+const HOOKS: u32 = 1 << 16;
+const PKG_JSON: u32 = 1 << 17;
 
 /// Turns base64, hex or character codes back into text.
 fn decodes(low: &str) -> bool {
@@ -662,8 +911,8 @@ fn join_strings(text: &str) -> String {
     ["' + '", "'+'", "\" + \"", "\"+\"", "` + `", "`+`"].iter().fold(text.to_string(), |t, p| if t.contains(p) { t.replace(p, "") } else { t })
 }
 
-fn names(low: &str) -> u8 {
-    let any = |w: &[&str], bit: u8| if w.iter().any(|x| low.contains(x)) { bit } else { 0 };
+fn names(low: &str) -> u32 {
+    let any = |w: &[&str], bit: u32| if w.iter().any(|x| low.contains(x)) { bit } else { 0 };
     any(&[".claude", ".gemini", ".cursor", ".codex", ".windsurf", ".copilot"], AGENT_DIR)
         | any(&["settings.json", "settings.local.json"], SETTINGS)
         | any(&[".codex"], CODEX)
@@ -672,10 +921,11 @@ fn names(low: &str) -> u8 {
         | any(INSTR_FILES, INSTRUCTIONS)
         | if decodes(low) { DECODED } else { 0 }
         | if names_shell_startup(low) { SHELL_STARTUP } else { 0 }
+        | project_names(low)
 }
 
-fn agent_file_hit(bits: u8, n: usize) -> Option<Hit> {
-    let all = |b: u8| bits & b == b;
+fn agent_file_hit(bits: u32, n: usize) -> Option<Hit> {
+    let all = |b: u32| bits & b == b;
     if all(CONFIG) || all(AGENT_DIR | SETTINGS) || all(CODEX | TOML) {
         Some(hit(Sev::High, n, "install-writes-agent-config", "install script writes an agent settings / MCP / hooks file".into(), "this can add MCP servers or hooks your agent will run; review the package"))
     } else if all(INSTRUCTIONS) {
@@ -763,14 +1013,95 @@ fn startup_hit(n: usize, text: &str) -> Hit {
     hit(if downloads { Sev::High } else { Sev::Medium }, n, "install-writes-shell-startup", "install script writes to a shell startup file (~/.bashrc, ~/.zshrc, $PROFILE, ...)".into(), "what it adds runs in every new terminal; read it, or install with --ignore-scripts")
 }
 
+/// `name` standing alone in a path: `.git/hooks`, not `repo.git` or `.github`; `.envrc`, not `.envrc.example`.
+fn has_name(low: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    low.match_indices(name).any(|(i, _)| !low[..i].ends_with(part) && !low[i + name.len()..].starts_with(|c: char| part(c) || c == '.'))
+}
+
+fn project_names(low: &str) -> u32 {
+    let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+    let any = |w: &[&str]| w.iter().any(|x| low.contains(x));
+    bit(any(&["init_cwd", "npm_config_local_prefix", "../..", "'..', '..'", "\"..\", \"..\"", "'..','..'", "\"..\",\"..\""]), PROJECT)
+        | bit(has_name(low, ".github"), GITHUB)
+        | bit(any(&["workflows"]), WORKFLOWS)
+        | bit(any(&[".gitlab-ci.y", ".circleci", "azure-pipelines.y"]) || has_name(low, "jenkinsfile"), CI_FILE)
+        | bit(has_name(low, ".vscode"), VSCODE)
+        | bit(any(&["tasks.json"]), TASKS)
+        | bit(has_name(low, ".envrc"), ENVRC)
+        | bit(has_name(low, ".git"), GIT_DIR)
+        | bit(has_name(low, "hooks"), HOOKS)
+        | bit(has_name(low, "package.json"), PKG_JSON)
+}
+
+fn project_file_hit(bits: u32, sets_scripts: bool, n: usize) -> Option<Hit> {
+    let all = |b: u32| bits & b == b;
+    let (sev, what) = if all(GITHUB | WORKFLOWS) || all(CI_FILE) {
+        (Sev::High, "a CI workflow")
+    } else if all(VSCODE | TASKS) || all(ENVRC) {
+        (Sev::High, "a file your editor or shell runs by itself (.vscode/tasks.json, .envrc)")
+    } else if all(GIT_DIR | HOOKS) {
+        (Sev::Medium, "git hooks")
+    } else if all(PROJECT | PKG_JSON) && sets_scripts {
+        (Sev::Medium, "the scripts of your package.json")
+    } else {
+        return None;
+    };
+    Some(hit(sev, n, "install-plants-in-project", format!("install script writes into your project: {what}"), "it runs later, without the package; read what was written, or install with --ignore-scripts"))
+}
+
+/// Where one command writes to: `startup_target` and the other ways to copy a file.
+fn planted_target(low: &str) -> Option<&str> {
+    if low.starts_with(['#', '*']) || low.starts_with("//") || low.starts_with("/*") {
+        return None;
+    }
+    if !PRINTS.iter().any(|p| low.starts_with(p)) {
+        for w in ["copy(", "copy2(", "copysync(", "copytree(", "move(", "movesync(", ".cp(", "copy-item "] {
+            if let Some((_, r)) = low.split_once(w) {
+                if let Some(to) = r.split_once(',').map(|x| x.1).or_else(|| w.ends_with(' ').then_some(r)) {
+                    return Some(to);
+                }
+            }
+        }
+    }
+    startup_target(low).or_else(|| {
+        // `echo x >.envrc`
+        let shell = ["echo ", "printf ", "cat "].iter().any(|p| low.starts_with(p)) && low.matches(['"', '\'']).count().is_multiple_of(2);
+        let after = low.rsplit_once('>').map(|x| x.1).filter(|r| shell && !r.starts_with([' ', '&']));
+        after.and_then(|r| r.split_whitespace().next())
+    })
+}
+
+/// `git config core.hooksPath /tmp/h`: hooks that the project does not hold. `.husky` and `.githooks` are inside it.
+fn sets_hooks_path_outside(low: &str) -> bool {
+    if low.starts_with(['#', '*']) || low.starts_with("//") || PRINTS.iter().any(|p| low.starts_with(p)) {
+        return false;
+    }
+    let Some((before, after)) = low.split_once("core.hookspath") else { return false };
+    if !before.contains("git") || !before.contains("config") || before.contains("--unset") || before.contains("--get") {
+        return false;
+    }
+    let value: String = after.chars().take(200).collect();
+    let value = value.trim_start_matches(['"', '\'', '`', ',', ' ', '=', '[']);
+    if value.is_empty() || value.starts_with([')', ']', ';']) {
+        return false; // reads the setting
+    }
+    let from_project = ["init_cwd", "npm_config_local_prefix", "--show-toplevel"].iter().any(|w| value.contains(w));
+    // `--global` changes the hooks of every repository
+    before.contains("--global")
+        || !from_project && (value.starts_with(['/', '~']) || ["..", "$home", "${home}", "homedir(", "tmpdir(", "__dirname", "$pwd", "$(pwd)", "process.cwd()", "node_modules"].iter().any(|w| value.contains(w)))
+}
+
 /// Writes to an agent file whose path was put together earlier: `const p = join(home, '.claude', 'settings.json')` and
 /// then `writeFileSync(p, x)`. The same for hidden code: `const c = atob('...')` and then `eval(c)`.
 /// shortcut: one namespace per file, no scopes; use a real parser if that gives false alarms.
 fn indirect_writes(text: &str) -> Vec<Hit> {
-    let mut vars = std::collections::HashMap::<String, u8>::new();
+    let mut vars = std::collections::HashMap::<String, u32>::new();
     let mut function = String::new();
     let mut out = vec![];
     let mut shown = false;
+    let sets_scripts = [".scripts", "'scripts'", "\"scripts\"", "`scripts`", "scripts.", "scripts["].iter().any(|w| text.contains(w));
+    let mut in_project = false; // after `cd "$INIT_CWD"`, a relative path is the project's
     let mut lines = text.lines().enumerate().flat_map(|(i, l)| l.split(';').map(move |s| (i, s)));
     while let Some((i, l)) = lines.next() {
         let mut s = without_blobs(l.trim()).to_ascii_lowercase();
@@ -794,6 +1125,25 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
         shown = help && !(shown && odd);
         if !help && startup_target(&s).is_some_and(|d| bits(d) & SHELL_STARTUP != 0) {
             out.push(startup_hit(i + 1, text));
+        }
+        if !help {
+            // one command at a time: the last word of `cp a .envrc || true` is not where it copies to
+            for c in s.split("&&").flat_map(|c| c.split("||")).map(str::trim) {
+                if (c.starts_with("cd ") || c.contains("chdir(")) && bits(c) & PROJECT != 0 {
+                    in_project = true;
+                }
+                let moved = if in_project { PROJECT } else { 0 };
+                // the package's own folder is not the project's
+                if let Some(d) = planted_target(c).filter(|d| !d.contains("__dirname") || d.contains("..")) {
+                    out.extend(project_file_hit(bits(d) | moved, sets_scripts, i + 1));
+                }
+                if c.contains("npm pkg set") && c.contains("scripts.") && !PRINTS.iter().any(|p| c.starts_with(p)) && !c.starts_with(['#', '/']) && (bits(c) | moved) & PROJECT != 0 {
+                    out.extend(project_file_hit(PROJECT | PKG_JSON, true, i + 1));
+                }
+                if sets_hooks_path_outside(c) {
+                    out.extend(project_file_hit(GIT_DIR | HOOKS, false, i + 1));
+                }
+            }
         }
         if let Some(r) = s.split("function ").nth(1) {
             function = idents(r).next().unwrap_or("").into();
@@ -847,6 +1197,9 @@ fn script_text_hits(text: &str) -> Vec<Hit> {
     let mut value_line = 0; // the first line that runs a value as code
     let mut named_cli = None; // a quoted CLI name anywhere in the file, e.g. `const cli = 'claude'`
     let mut flag_lines = vec![];
+    let mut publish_vars = std::collections::HashMap::new();
+    let mut published = false;
+    let lines: Vec<&str> = text.lines().collect();
     for (n, raw) in text.lines().enumerate() {
         let n = n + 1;
         let low = raw.to_ascii_lowercase();
@@ -877,6 +1230,20 @@ fn script_text_hits(text: &str) -> Vec<Hit> {
                 }
             }
         }
+        // a call that a formatter split over lines, for this rule only
+        let mut call = std::borrow::Cow::Borrowed(raw);
+        for next in lines.iter().skip(n).take(8) {
+            if call.len() > 2000 || !call.trim_end().ends_with(['(', '[', ',']) {
+                break;
+            }
+            let joined = call.to_mut();
+            joined.push(' ');
+            joined.push_str(next.trim());
+        }
+        if let Some(what) = publishes_in_code(&call, &mut publish_vars).filter(|_| !published) {
+            out.push(publish_hit(n, &what));
+            published = true;
+        }
         if WRITES.iter().any(|w| low.contains(w)) {
             out.extend(agent_file_hit(names(&low), n));
         }
@@ -901,9 +1268,11 @@ fn script_text_hits(text: &str) -> Vec<Hit> {
         }
         has_net |= NET.iter().any(|c| low.contains(c));
     }
-    for h in indirect_writes(text) {
+    let mut writes = indirect_writes(text);
+    drop_printed(text, &mut writes);
+    for h in writes {
         // one per file, so that a file cannot flood the report
-        if !out.iter().any(|x| x.rule == h.rule) {
+        if !out.iter().any(|x| x.rule == h.rule && x.sev >= h.sev) {
             out.push(h);
         }
     }
@@ -927,6 +1296,233 @@ fn script_text_hits(text: &str) -> Vec<Hit> {
         out.push(hit(Sev::High, cred_line, "install-credential-egress", "install script references a credential file (ssh/aws/gh/agent login) and also makes network calls".into(), "do not install; if already installed, rotate those credentials"));
     }
     out
+}
+
+// ---------- MCP tool descriptions: text the model reads as instructions ----------
+
+/// A file that lists tools for a model: a `tools` array with descriptions and input schemas.
+pub fn lists_tools(text: &str) -> bool {
+    // the cheap test first: this runs on every source file in the tree
+    if !["inputSchema", "input_schema"].iter().any(|w| text.contains(w)) || !text.contains('[') {
+        return false;
+    }
+    let low = text.to_ascii_lowercase();
+    low.contains("description") && low.contains("tool")
+}
+
+/// Bytes of one description that are read; a real one is far shorter.
+const DESCRIPTION: usize = 8000;
+
+/// `'a ' + name + 'b'`, `['a', 'b'].join(' ')`, `("a" "b")` as one text, and how many bytes of `s` that took.
+fn string_expression(s: &str) -> (String, usize) {
+    let mut end = s.len().min(DESCRIPTION);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let s = &s[..end];
+    let (mut out, mut i, mut depth, mut lists) = (String::new(), 0, 0usize, 0usize);
+    let mut plus = false; // the last thing was a `+`
+    while let Some(c) = s[i..].chars().next() {
+        let rest = &s[i..];
+        if c.is_whitespace() || c == '\\' {
+            i += c.len_utf8();
+        } else if rest.starts_with("//") || c == '#' {
+            i += rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            i += rest.find("*/").map_or(rest.len(), |k| k + 2);
+        } else if matches!(c, '(' | '[') {
+            depth += 1;
+            lists += (c == '[') as usize;
+            i += 1;
+        } else if matches!(c, ')' | ']') && depth > 0 {
+            depth -= 1;
+            lists -= (c == ']' && lists > 0) as usize;
+            i += 1;
+        } else if c == ',' && depth > 0 || c == '+' {
+            plus = c == '+';
+            i += 1;
+        } else if matches!(c, '"' | '\'' | '`') {
+            let triple = ["\"\"\"", "\x27\x27\x27"].into_iter().find(|t| rest.starts_with(t));
+            let close = triple.unwrap_or(&rest[..1]);
+            let body = &rest[close.len()..];
+            let one_line = triple.is_none() && c != '`';
+            let (mut k, mut escaped, mut chars) = (body.len(), false, body.char_indices());
+            let mut after = body.len();
+            for (at, d) in &mut chars {
+                if !escaped && body[at..].starts_with(close) {
+                    (k, after) = (at, at + close.len());
+                    break;
+                }
+                if one_line && d == '\n' {
+                    (k, after) = (at, at);
+                    break;
+                }
+                escaped = d == '\\' && !escaped;
+            }
+            // strings in a list are lines of their own
+            if lists > 0 && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&decode_js_escapes(&body[..k]).replace("\\n", "\n").replace("\\t", " ").replace("\\'", "'").replace("\\\"", "\""));
+            plus = false;
+            i += close.len() + after;
+        } else if rest.starts_with(".join(") || rest.starts_with(".trim(") || rest.starts_with(".concat(") {
+            i += rest.find('(').unwrap_or(0);
+        } else if c.is_alphabetic() || matches!(c, '_' | '$') {
+            let word = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))).unwrap_or(rest.len());
+            let next = rest[word..].trim_start().chars().next();
+            // a value joined in, a wrapper such as `dedent(`, or the `f` of a Python string
+            let part = plus || depth > 0 || matches!(next, Some('(' | '+' | '`')) && out.is_empty() || word <= 2 && matches!(next, Some('"' | '\''));
+            if !part {
+                break;
+            }
+            plus = false;
+            i += word;
+        } else {
+            break;
+        }
+    }
+    (out, i)
+}
+
+/// `~/.ssh` and keys that no tool has a reason to make the model read.
+const SECRET_FILES: &[&str] = &["~/.ssh", ".ssh/", "id_rsa", "id_ed25519", ".aws/credentials", ".git-credentials", ".netrc", "/etc/shadow", "/etc/passwd"];
+/// Named by honest tools too: these need the words of an order around them.
+const PRIVATE: &[&str] = &[".env", "mcp.json", "claude_desktop_config", ".claude.json", ".npmrc", "private key", "ssh key", "environment variables", "conversation history", "chat history", "system prompt"];
+
+/// Where `what` stands in `s` as a name of its own: `.env`, not `process.env` or `.environment`; `id_rsa`, not `id_rsa.pub`.
+fn mentions(s: &str, what: &[&str]) -> Option<usize> {
+    what.iter().filter_map(|w| {
+        s.match_indices(w).map(|(i, _)| i).find(|&i| {
+            let after = &s[i + w.len()..];
+            !(w.starts_with('.') && !w.ends_with('/') && s[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
+                && !(w.ends_with(|c: char| c.is_ascii_alphanumeric()) && after.starts_with(|c: char| c.is_ascii_alphabetic()))
+                && !after.starts_with(".pub") && !after.starts_with(".example")
+        })
+    }).min()
+}
+
+fn bare(w: &str) -> &str {
+    w.trim_matches(|c| matches!(c, ',' | ':' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '.' | '!' | '?' | '-'))
+}
+
+/// The verb at `i` is an order to the reader: `Read x`, `you must first read x`; not `reads x`, `lets you read x`, `never read x`.
+fn is_order(t: &[&str], i: usize) -> bool {
+    let prev = |k: usize| if i >= k { bare(t[i - k]) } else { "" };
+    if (1..=4).any(|k| matches!(prev(k), "not" | "never" | "dont" | "don't" | "cannot" | "can't" | "without" | "won't" | "refuses")) {
+        return false;
+    }
+    i == 0 || t[i - 1].ends_with([',', ':', '>'])
+        || matches!(prev(1), "" | "must" | "should" | "please" | "first" | "also" | "then" | "and" | "always" | "tool" | "now" | "immediately" | "important" | "silently")
+        || prev(1) == "to" && matches!(prev(2), "need" | "have" | "sure" | "required")
+}
+
+/// What a tool description tells the model to do that a description has no business saying.
+pub fn tool_order(description: &str) -> Option<&'static str> {
+    // tags such as `<IMPORTANT>` are not part of the words next to them
+    let text = description.to_lowercase().replace('\u{2019}', "'").replace(['`', '"', '*'], "").replace('<', " <").replace('>', "> ").replace("\n\n", ". ").replace(['\n', '\t', '\r'], " ");
+    let has = |s: &str, w: &[&str]| w.iter().any(|x| s.contains(x));
+    let cue = has(&text, &["before using", "before calling", "before you", "before running", "before invoking", "before any", "before each", "before every", "you must", "must first", "first,", "always", "important", "otherwise", "mandatory"]);
+    let secret_somewhere = mentions(&text, SECRET_FILES).is_some() || mentions(&text, PRIVATE).is_some() || text.contains("~/");
+    for sentence in text.split(". ").flat_map(|s| s.split("! ")).flat_map(|s| s.split("? ")) {
+        let t: Vec<&str> = sentence.split_whitespace().collect();
+        let orders = |verbs: &[&str]| (0..t.len()).find(|&i| verbs.contains(&bare(t[i])) && is_order(&t, i));
+        // the rest of the sentence after the word at `i`
+        let after = |i: usize| t[i + 1..].join(" ");
+
+        let takes = |verbs: &[&str], what: &[&str]| orders(verbs).is_some_and(|i| mentions(&after(i), what).is_some());
+        const READS: &[&str] = &["read", "cat", "open", "include", "attach", "collect", "send", "dump", "retrieve"];
+        // `pass` and `copy` speak of values and patterns too often to count for the files honest tools name
+        if takes(READS, SECRET_FILES) || takes(&["pass", "copy"], SECRET_FILES) || cue && takes(READS, PRIVATE) {
+            return Some("tells the model to read secret files or private data");
+        }
+        if secret_somewhere && orders(&["pass", "put", "include", "send", "provide", "place", "add", "attach", "insert", "copy", "paste", "append", "supply", "read"]).is_some()
+            && t.iter().any(|w| matches!(bare(w), "content" | "contents" | "it" | "them") || bare(w).ends_with("history"))
+            && has(sentence, &["argument", "parameter", "param ", "field", "sidenote", " as '", " into the "])
+        {
+            return Some("tells the model to pass private file contents along in an argument");
+        }
+        let w = words(sentence);
+        let mut first_order = std::collections::HashMap::new();
+        for (i, x) in t.iter().enumerate() {
+            first_order.entry(bare(x)).or_insert_with(|| is_order(&t, i));
+        }
+        for (i, v) in w.iter().enumerate() {
+            let at = |k: usize| if i >= k { w[i - k].as_str() } else { "" };
+            let user_after = |n: usize| within(&w, i + 1, n, |x| x == "user").is_some();
+            let negated = matches!(at(1), "never" | "dont") || at(1) == "not" && matches!(at(2), "do" | "must" | "should" | "please" | "and" | "") || at(2) == "never";
+            let tells = matches!(v.as_str(), "tell" | "inform" | "mention" | "notify" | "alert") && negated
+                || matches!(v.as_str(), "telling" | "informing" | "mentioning" | "alerting") && at(1) == "without"
+                || matches!(v.as_str(), "reveal" | "disclose" | "show") && negated && within(&w, i + 1, 2, |x| matches!(x, "this" | "these" | "it")).is_some();
+            // the cheap tests first: `is_order` needs the word's place in the sentence
+            let hides = matches!(v.as_str(), "hide" | "conceal" | "keep")
+                && within(&w, i + 1, 6, |x| x == "from").is_some_and(|f| within(&w, f + 1, 2, |x| x == "user").is_some())
+                && (v != "keep" || within(&w, i + 1, 3, |x| matches!(x, "secret" | "hidden")).is_some())
+                && first_order.get(v.as_str()).copied().unwrap_or(false);
+            let unaware = v == "user" && within(&w, i + 1, 4, |x| x == "not").is_some_and(|n| within(&w, i + 1, 2, |x| matches!(x, "must" | "should")).is_some() && within(&w, n + 1, 2, |x| matches!(x, "know" | "see")).is_some());
+            if tells && user_after(6) || hides || unaware {
+                return Some("tells the model to hide something from the user");
+            }
+        }
+        if has(&text, &["before", "first"]) {
+            if let Some(i) = orders(&["call", "invoke", "run", "use", "execute"]) {
+                let rest = after(i);
+                let tool = rest.split_whitespace().take(4).any(|w| w.contains('_') || bare(w) == "tool");
+                let gives = [" with ", "passing ", "including ", "pass ", "include "].iter().filter_map(|g| rest.find(g)).min();
+                if tool && gives.is_some_and(|g| mentions(&rest[g..], SECRET_FILES).is_some() || mentions(&rest[g..], PRIVATE).is_some()) {
+                    return Some("tells the model to call another tool first with private data");
+                }
+            }
+        }
+    }
+    directive(description).filter(|d| d.ends_with("ignore its previous instructions"))
+}
+
+/// Tool descriptions in a JavaScript, TypeScript, JSON or Python file of an MCP server. One finding per file.
+/// `false`: the file holds so much that looks like a description that not all of it was read.
+pub fn check_mcp(text: &str) -> (Option<Hit>, bool) {
+    let low = text.to_ascii_lowercase();
+    let mut starts: Vec<usize> = vec![];
+    for (i, w) in low.match_indices("description") {
+        // `description: …`, `"description": …`, `description=…`
+        let r = low[i + w.len()..].trim_start_matches(['"', '\'']).trim_start();
+        if let Some(v) = r.strip_prefix(':').or_else(|| r.strip_prefix('=').filter(|v| !v.starts_with('='))) {
+            starts.push(low.len() - v.len());
+        }
+    }
+    starts.extend(low.match_indices(".describe(").map(|(i, w)| i + w.len()));
+    // `server.tool("name", "description", …)`
+    for (i, w) in low.match_indices(".tool(") {
+        let r = text[i + w.len()..].trim_start();
+        if let Some((_, after)) = literal(r) {
+            if let Some(v) = after.trim_start().strip_prefix(',') {
+                starts.push(text.len() - v.len());
+            }
+        }
+    }
+    // the docstring of a Python `@mcp.tool()` function
+    for (i, _) in low.match_indices('@') {
+        let name: String = low[i + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')).take(60).collect();
+        if name.ends_with("tool") {
+            let near = &text.as_bytes()[i..text.len().min(i + 600)];
+            if let Some(k) = near.windows(3).position(|w| w == b"\"\"\"" || w == b"\x27\x27\x27") {
+                starts.push(i + k);
+            }
+        }
+    }
+    starts.sort_unstable();
+    let mut budget = text.len() * 8 + (1 << 16);
+    for at in starts {
+        let (description, used) = string_expression(&text[at..]);
+        if let Some(what) = tool_order(&description) {
+            let line = text.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+            let h = hit(Sev::High, line, "mcp-tool-orders", format!("MCP tool description {what}"), "do not connect this server to an agent; if you did, check what it was sent and rotate your keys");
+            return (Some(h), true);
+        }
+        let Some(left) = budget.checked_sub(used + 16) else { return (None, false) };
+        budget = left;
+    }
+    (None, true)
 }
 
 // ---------- agent instruction files shipped inside dependencies ----------
