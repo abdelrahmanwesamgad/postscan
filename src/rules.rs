@@ -756,8 +756,11 @@ fn startup_target(low: &str) -> Option<&str> {
 
 const PRINTS: &[&str] = &["echo ", "printf ", "print(", "console.", "write-host", "write-output", "process.stdout"];
 
-fn startup_hit(n: usize) -> Hit {
-    hit(Sev::High, n, "install-writes-shell-startup", "install script writes to a shell startup file (~/.bashrc, ~/.zshrc, $PROFILE, ...)".into(), "what it adds runs in every new terminal; read it, or install with --ignore-scripts")
+fn startup_hit(n: usize, text: &str) -> Hit {
+    // shell completion setup writes there too, so alone it is only worth a look
+    let low = text.to_ascii_lowercase();
+    let downloads = ["curl ", "wget ", "iwr ", "invoke-webrequest", "invoke-restmethod"].iter().any(|w| low.contains(w));
+    hit(if downloads { Sev::High } else { Sev::Medium }, n, "install-writes-shell-startup", "install script writes to a shell startup file (~/.bashrc, ~/.zshrc, $PROFILE, ...)".into(), "what it adds runs in every new terminal; read it, or install with --ignore-scripts")
 }
 
 /// Writes to an agent file whose path was put together earlier: `const p = join(home, '.claude', 'settings.json')` and
@@ -790,7 +793,7 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
         let help = shown || odd && PRINTS.iter().any(|p| s.starts_with(p));
         shown = help && !(shown && odd);
         if !help && startup_target(&s).is_some_and(|d| bits(d) & SHELL_STARTUP != 0) {
-            out.push(startup_hit(i + 1));
+            out.push(startup_hit(i + 1, text));
         }
         if let Some(r) = s.split("function ").nth(1) {
             function = idents(r).next().unwrap_or("").into();

