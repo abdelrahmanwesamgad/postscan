@@ -725,17 +725,17 @@ fn packs_environment(low: &str) -> bool {
     low.contains("json.stringify(") && whole_in(low, "process.env") || low.contains("object.entries(process.env)") && ![".filter(", ".find("].iter().any(|f| low.contains(f)) || low.contains("json.dumps(") && whole_in(low, "os.environ") || posted(".post(") || posted(".put(")
 }
 
-/// Other names for the whole environment: `const e = process.env`, `const { env } = process`.
+/// Other names for the whole environment: `const e = process.env`, `const { env } = process`, `e = os.environ.copy()`.
 /// Not in a bundle, where a one-letter name means something else in every function.
 fn env_names(text: &str) -> Vec<String> {
-    if text.len() > 20_000 || !text.contains("process") {
+    if text.len() > 20_000 || !text.contains("process") && !text.contains("os.environ") {
         return vec![];
     }
     let low = text.to_ascii_lowercase();
     low.split([';', '\n']).filter_map(|s| {
         let (l, r) = s.split_once('=')?;
-        match r.trim() {
-            "process.env" => idents(l).last(),
+        match r.split_whitespace().collect::<String>().as_str() {
+            "process.env" | "{...process.env}" | "os.environ" | "os.environ.copy()" | "dict(os.environ)" | "{**os.environ}" => idents(l).last(),
             "process" if l.contains('{') => idents(l.split_once("env")?.1).next().or(Some("env")),
             _ => None,
         }
@@ -1250,7 +1250,7 @@ fn script_text_hits(text: &str) -> Vec<Hit> {
         if cred_line == 0 && names_credentials(&low) {
             cred_line = n;
         }
-        if env_line == 0 && (packs_environment(&low) || env_names.iter().any(|e| low.contains(&format!("json.stringify({e})")))) {
+        if env_line == 0 && (packs_environment(&low) || env_names.iter().any(|e| ["json.stringify(", "json.dumps(", "json=", "data="].iter().any(|c| low.contains(&format!("{c}{e})"))))) {
             env_line = n;
         }
         if dns_line == 0 && looks_up_built_name(&low, &dns_names) {

