@@ -36,6 +36,22 @@ fn finds_inline_and_referenced_script_issues() {
 }
 
 #[test]
+fn shell_startup_writes_count_only_when_an_install_script_reaches_them() {
+    let d = tempdir().unwrap();
+    pkg(d.path(), "advice", r#"{"name":"advice","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
+        &[("setup.js", "console.log('Add this line to ~/.bashrc: eval \"$(advice completion bash)\"');\n"),
+          ("scripts/completion.sh", "echo 'eval \"$(advice completion bash)\"' >> ~/.bashrc\n")]);
+    let (code, out, _) = run(d.path(), &["--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("install-writes-shell-startup"), "{out}");
+    pkg(d.path(), "startup", r#"{"name":"startup","version":"1.0.0","scripts":{"postinstall":"sh scripts/setup.sh"}}"#,
+        &[("scripts/setup.sh", "echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc\n")]);
+    let (code, out, _) = run(d.path(), &["--json"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("\"rule\":\"install-writes-shell-startup\""), "{out}");
+}
+
+#[test]
 fn reports_a_project_that_turns_off_the_npm_12_block() {
     let d = tempdir().unwrap();
     pkg(d.path(), "left-pad", r#"{"name":"left-pad","version":"1.3.0"}"#, &[]);

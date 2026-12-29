@@ -403,6 +403,7 @@ const TOML: u8 = 8;
 const CONFIG: u8 = 16;
 const INSTRUCTIONS: u8 = 32;
 const DECODED: u8 = 64;
+const SHELL_STARTUP: u8 = 128;
 
 /// Turns base64, hex or character codes back into text.
 fn decodes(low: &str) -> bool {
@@ -670,6 +671,7 @@ fn names(low: &str) -> u8 {
         | any(CFG_FILES, CONFIG)
         | any(INSTR_FILES, INSTRUCTIONS)
         | if decodes(low) { DECODED } else { 0 }
+        | if names_shell_startup(low) { SHELL_STARTUP } else { 0 }
 }
 
 fn agent_file_hit(bits: u8, n: usize) -> Option<Hit> {
@@ -715,7 +717,47 @@ fn destination(low: &str) -> Option<&str> {
         return Some(&low[..i]);
     }
     // one word only: in JavaScript `a > b` is a comparison
-    after(">>").or_else(|| after(" > ")).or_else(|| after("tee ")).and_then(|r| r.split_whitespace().next()).or_else(|| ["cp ", "mv ", "ln -"].iter().any(|w| low.contains(w)).then(|| low.split_whitespace().last()).flatten())
+    after(">>").or_else(|| after(" > ")).or_else(|| after("tee ")).and_then(|r| r.split_whitespace().find(|w| !w.starts_with('-'))).or_else(|| ["cp ", "mv ", "ln -"].iter().any(|w| low.contains(w)).then(|| low.split_whitespace().last()).flatten())
+}
+
+/// A shell startup file of the user as a whole name: `~/.bashrc`, not `backup.bashrc` or `.bashrc.bak`
+fn names_shell_startup(low: &str) -> bool {
+    [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", "config.fish", "$profile", "${profile}"].iter().any(|n| {
+        low.match_indices(n).any(|(i, _)| {
+            let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+            !low[..i].ends_with(|c| part(c) || c == '.') && !low[i + n.len()..].starts_with(|c| part(c) || c == '.' && !n.starts_with('$'))
+        })
+    })
+}
+
+/// The part of a statement that names the shell startup file it writes to. Printed advice and comments do not count.
+fn startup_target(low: &str) -> Option<&str> {
+    if low.starts_with(['#', '*']) || low.starts_with("//") || low.starts_with("/*") {
+        return None;
+    }
+    if PRINTS.iter().any(|p| low.starts_with(p)) {
+        // `echo "run: x >> ~/.bashrc"` prints, `echo x >> ~/.bashrc` writes: the arrow must stand outside the quotes
+        let mut quote = None;
+        let bare = |c: &char| match quote {
+            Some(q) => { if *c == q { quote = None } false }
+            None => { if matches!(c, '\'' | '"' | '`') { quote = Some(*c) } quote.is_none() }
+        };
+        let bare: String = low.chars().filter(bare).collect();
+        if !bare.contains('>') && !bare.contains("| tee ") {
+            return None;
+        }
+    }
+    let opens = low.contains("open(") && ["'a'", "\"a\"", "'w'", "\"w\"", "'a+'", "\"a+\""].iter().any(|m| low.contains(m));
+    if opens || ["add-content", "set-content", "out-file", "sed -i"].iter().any(|w| low.contains(w)) {
+        return Some(low);
+    }
+    destination(low)
+}
+
+const PRINTS: &[&str] = &["echo ", "printf ", "print(", "console.", "write-host", "write-output", "process.stdout"];
+
+fn startup_hit(n: usize) -> Hit {
+    hit(Sev::High, n, "install-writes-shell-startup", "install script writes to a shell startup file (~/.bashrc, ~/.zshrc, $PROFILE, ...)".into(), "what it adds runs in every new terminal; read it, or install with --ignore-scripts")
 }
 
 /// Writes to an agent file whose path was put together earlier: `const p = join(home, '.claude', 'settings.json')` and
@@ -725,6 +767,7 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
     let mut vars = std::collections::HashMap::<String, u8>::new();
     let mut function = String::new();
     let mut out = vec![];
+    let mut shown = false;
     let mut lines = text.lines().enumerate().flat_map(|(i, l)| l.split(';').map(move |s| (i, s)));
     while let Some((i, l)) = lines.next() {
         let mut s = without_blobs(l.trim()).to_ascii_lowercase();
@@ -742,6 +785,13 @@ fn indirect_writes(text: &str) -> Vec<Hit> {
             out.push(hidden_hit(i + 1));
         }
         out.extend(destination(&s).and_then(|d| agent_file_hit(bits(d), i + 1)));
+        // help text in a template string over several lines: console.log(`...`)
+        let odd = s.replace("\\`", "").matches('`').count() % 2 == 1;
+        let help = shown || odd && PRINTS.iter().any(|p| s.starts_with(p));
+        shown = help && !(shown && odd);
+        if !help && startup_target(&s).is_some_and(|d| bits(d) & SHELL_STARTUP != 0) {
+            out.push(startup_hit(i + 1));
+        }
         if let Some(r) = s.split("function ").nth(1) {
             function = idents(r).next().unwrap_or("").into();
         }
