@@ -1,10 +1,11 @@
-# Unreleased
+# v0.1.28
 
 - New rule `install-plants-in-project`: an install script that writes into the project that installs it. HIGH for CI workflows and editor auto-run files (`.vscode/tasks.json`, `.envrc`), MEDIUM for git hooks and `package.json` scripts.
 - New rule `install-publishes`, HIGH: an install script that publishes or pushes with your logins (`npm publish`, `git push`, `cargo publish`, `gh repo create`, ...).
 - New rule `mcp-tool-orders`, HIGH: an MCP server whose tool descriptions give the model orders.
 - A scan now reads the source files of every package to find MCP servers, so it takes longer. A source file of an MCP server over 5 MB is reported as `file-not-checked` (exit 2).
-- Not yet run on real trees: false alarms and scan time of these rules are not measured.
+- A whole environment sent as form data, or copied to another name in Python first, is found (`install-env-egress`).
+- On 2,958 normal packages: no new HIGH, and 6 new MEDIUM `file-not-checked` for files over 5 MB. The scan took 201 seconds instead of 195.
 
 # v0.1.27
 
